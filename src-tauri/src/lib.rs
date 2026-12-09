@@ -1,4 +1,5 @@
 mod files;
+mod native;
 mod thumbs;
 
 use serde::Serialize;
@@ -250,6 +251,7 @@ pub fn run() {
                 let ver = if v.patch == 0 { format!("{}.{}", v.major, v.minor) } else { v.to_string() };
                 let _ = w.set_title(&format!("{} {ver}", info.name));
             }
+            native::init(app);
             let cache = app.path().app_cache_dir()?.join("thumbs");
             thumbs::init(cache);
             Ok(())
@@ -272,7 +274,9 @@ pub fn run() {
             files::paste_files,
             files::save_image,
             files::reveal,
-            files::recycle
+            files::recycle,
+            native::start_drag,
+            native::ctrl_down
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -2,23 +2,90 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Item, fullSrc, load, save } from "./lib";
 import { IClose } from "./icons";
+import { FILTERS, mix, runFilter } from "./filters";
 
-type Tool = "rect" | "lasso" | "poly" | "crop" | "brush" | "mosaic" | "text" | "adjust" | "hand";
+type Tool = "rect" | "lasso" | "poly" | "crop" | "shape" | "brush" | "mosaic" | "text" | "adjust" | "filter" | "hand";
+type SelMode = "rect" | "lasso" | "poly";
+type ShapeKind = "rect" | "oval" | "line" | "arrow";
+type Shape = { kind: ShapeKind; a: Pt; b: Pt; stroke: string | null; width: number; fill: string | null; alpha: number };
 type Pt = { x: number; y: number };
 type Rect = { x: number; y: number; w: number; h: number };
 type Adj = Record<(typeof ADJ)[number][0], number>;
 
-const TOOLS: [Tool, string, string, string][] = [
-  ["rect", "▭", "Rectangle select", "S"],
-  ["lasso", "➰", "Free select (lasso)", "L"],
-  ["poly", "⬠", "Line select (polygon) — click points, double-click / Enter to close", "P"],
+const Svg = ({ children }: { children: React.ReactNode }) => (
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">{children}</svg>
+);
+// selection icons are dotted, so they don't look like the rectangle shape tool
+const ISelRect = () => <Svg><rect x="3.5" y="5.5" width="17" height="13" strokeDasharray="2.6 2.4" /></Svg>;
+const ILasso = () => (
+  <Svg><ellipse cx="12.5" cy="9.5" rx="8" ry="5.5" strokeDasharray="2.6 2.4" /><path d="M7.5 13.5c-1.6 1.4-1.4 3.4.3 4 1.4.5 2.2 1.6 1.6 3" /></Svg>
+);
+const IPoly = () => <Svg><path d="M4 18 6.5 6l8-2.5L20 11l-5.5 8.5z" strokeDasharray="2.6 2.4" /><circle cx="4" cy="18" r="1.3" fill="currentColor" /></Svg>;
+const IShape = () => <Svg><rect x="3" y="3" width="11" height="11" rx="1" /><circle cx="15.5" cy="15.5" r="5.5" fill="currentColor" fillOpacity="0.35" /></Svg>;
+const IFilter = () => <Svg><circle cx="9" cy="9" r="5.5" /><circle cx="15" cy="9" r="5.5" /><circle cx="12" cy="14.5" r="5.5" /></Svg>;
+
+const SEL_MODES: [SelMode, () => React.ReactElement, string, string][] = [
+  ["rect", ISelRect, "Rectangle select", "S"],
+  ["lasso", ILasso, "Free select (lasso)", "L"],
+  ["poly", IPoly, "Line select (polygon) — click points, double-click / Enter to close", "P"],
+];
+const TOOLS: [Tool, React.ReactNode, string, string][] = [
   ["crop", "⛶", "Crop", "C"],
+  ["shape", <IShape />, "Shapes: rectangle, oval, line, arrow", "U"],
   ["brush", "🖌", "Brush", "B"],
   ["mosaic", "▦", "Mosaic brush", "X"],
   ["text", "T", "Text", "T"],
   ["adjust", "◐", "Color adjust", "A"],
+  ["filter", <IFilter />, "Filters", "F"],
   ["hand", "✋", "Pan (or hold Space / middle mouse)", "H"],
 ];
+const SHAPES: [ShapeKind, string, string][] = [
+  ["rect", "▭", "Rectangle (Shift = square)"],
+  ["oval", "◯", "Oval (Shift = circle)"],
+  ["line", "╱", "Line (Shift = straight angles)"],
+  ["arrow", "➔", "Arrow (Shift = straight angles)"],
+];
+
+function drawShape(g: CanvasRenderingContext2D, sh: Shape) {
+  const { a, b } = sh;
+  g.save();
+  g.globalAlpha = sh.alpha;
+  g.lineWidth = sh.width;
+  g.lineJoin = "round";
+  g.lineCap = "round";
+  if (sh.stroke) g.strokeStyle = sh.stroke;
+  if (sh.kind === "line" || sh.kind === "arrow") {
+    g.strokeStyle = sh.stroke ?? sh.fill ?? "#000";
+    g.fillStyle = g.strokeStyle;
+    const ang = Math.atan2(b.y - a.y, b.x - a.x);
+    const head = Math.max(12, sh.width * 4);
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    const end = sh.kind === "arrow" && len > head ? { x: b.x - Math.cos(ang) * head * 0.8, y: b.y - Math.sin(ang) * head * 0.8 } : b;
+    g.beginPath();
+    g.moveTo(a.x, a.y);
+    g.lineTo(end.x, end.y);
+    g.stroke();
+    if (sh.kind === "arrow") {
+      g.beginPath();
+      g.moveTo(b.x, b.y);
+      g.lineTo(b.x - Math.cos(ang - 0.45) * head, b.y - Math.sin(ang - 0.45) * head);
+      g.lineTo(b.x - Math.cos(ang + 0.45) * head, b.y - Math.sin(ang + 0.45) * head);
+      g.closePath();
+      g.fill();
+    }
+  } else {
+    const r = normRect(a, b);
+    const path = new Path2D();
+    if (sh.kind === "rect") path.rect(r.x, r.y, r.w, r.h);
+    else path.ellipse(r.x + r.w / 2, r.y + r.h / 2, r.w / 2, r.h / 2, 0, 0, Math.PI * 2);
+    if (sh.fill) {
+      g.fillStyle = sh.fill;
+      g.fill(path);
+    }
+    if (sh.stroke && sh.width > 0) g.stroke(path);
+  }
+  g.restore();
+}
 
 const ADJ = [
   ["exposure", "Exposure"],
@@ -146,6 +213,17 @@ export default function Editor({ item, onClose, onSaved }: Props) {
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [err, setErr] = useState("");
   const [tool, setToolState] = useState<Tool>("rect");
+  const [selMode, setSelMode] = useState<SelMode>(() => load("ed.selMode", "rect"));
+  const [selFly, setSelFly] = useState(false);
+  const [shapeKind, setShapeKind] = useState<ShapeKind>(() => load("ed.shape", "rect"));
+  const [shBorder, setShBorder] = useState(() => load("ed.shBorder", true));
+  const [shWidth, setShWidth] = useState(() => load("ed.shWidth", 8));
+  const [shFill, setShFill] = useState(() => load("ed.shFill", false));
+  const [fillColor, setFillColor] = useState(() => load("ed.fillColor", "#ffd60a"));
+  const [filterId, setFilterId] = useState<string | null>(null);
+  const [strength, setStrength] = useState(() => load("ed.strength", 100));
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
+  const [busy, setBusy] = useState("");
   const [color, setColor] = useState(() => load("ed.color", "#ff3b30"));
   const [brush, setBrush] = useState(() => load("ed.brush", 24));
   const [opacity, setOpacity] = useState(() => load("ed.opacity", 100));
@@ -168,9 +246,12 @@ export default function Editor({ item, onClose, onSaved }: Props) {
   const vt = useRef({ scale: 1, ox: 0, oy: 0 });
   const undo = useRef<HTMLCanvasElement[]>([]);
   const redo = useRef<HTMLCanvasElement[]>([]);
-  const st = useRef({ sel, crop, tool, adj, color, brush, opacity, block, mbrush });
-  st.current = { sel, crop, tool, adj, color, brush, opacity, block, mbrush };
+  const st = useRef({ sel, crop, tool, adj, color, brush, opacity, block, mbrush, filterId, strength });
+  st.current = { sel, crop, tool, adj, color, brush, opacity, block, mbrush, filterId, strength };
   const draft = useRef<{ kind: "rect" | "lasso" | "poly" | "crop"; pts: Pt[]; hover?: Pt } | null>(null);
+  const shapeDraft = useRef<Shape | null>(null);
+  const filtCache = useRef<{ id: string; src: ImageData; data: ImageData } | null>(null);
+  const textRef = useRef<HTMLTextAreaElement>(null);
   const drag = useRef<{ mode: string; start: Pt; last: Pt; sx: number; sy: number; ox: number; oy: number; orig?: Rect } | null>(null);
   const stroke = useRef<HTMLCanvasElement | null>(null);
   const mosaicSrc = useRef<HTMLCanvasElement | null>(null);
@@ -187,6 +268,13 @@ export default function Editor({ item, onClose, onSaved }: Props) {
   useEffect(() => save("ed.font", fontSize), [fontSize]);
   useEffect(() => save("ed.bold", bold), [bold]);
   useEffect(() => save("ed.outline", outline), [outline]);
+  useEffect(() => save("ed.selMode", selMode), [selMode]);
+  useEffect(() => save("ed.shape", shapeKind), [shapeKind]);
+  useEffect(() => save("ed.shBorder", shBorder), [shBorder]);
+  useEffect(() => save("ed.shWidth", shWidth), [shWidth]);
+  useEffect(() => save("ed.shFill", shFill), [shFill]);
+  useEffect(() => save("ed.fillColor", fillColor), [fillColor]);
+  useEffect(() => save("ed.strength", strength), [strength]);
 
   // ---------- drawing ----------
   const raf = useRef(0);
@@ -228,12 +316,13 @@ export default function Editor({ item, onClose, onSaved }: Props) {
     g.imageSmoothingEnabled = scale < 2;
     g.imageSmoothingQuality = "high";
     g.drawImage(d, 0, 0);
-    if (tool === "adjust" && preview.current && adjActive(adj)) {
+    if (((tool === "adjust" && adjActive(adj)) || (tool === "filter" && st.current.filterId)) && preview.current) {
       g.save();
       if (sel) g.clip(polyPath(sel));
       g.drawImage(preview.current.out, 0, 0, d.width, d.height);
       g.restore();
     }
+    if (shapeDraft.current) drawShape(g, shapeDraft.current);
     if (stroke.current) {
       g.save();
       if (sel) g.clip(polyPath(sel));
@@ -324,7 +413,7 @@ export default function Editor({ item, onClose, onSaved }: Props) {
     if (!raf.current) raf.current = requestAnimationFrame(draw);
   }, [draw]);
 
-  useEffect(() => redraw(), [sel, crop, tool, adj, opacity, brush, mbrush, redraw]);
+  useEffect(() => redraw(), [sel, crop, tool, adj, opacity, brush, mbrush, filterId, strength, redraw]);
 
   // marching ants
   useEffect(() => {
@@ -541,6 +630,82 @@ export default function Editor({ item, onClose, onSaved }: Props) {
     redraw();
   };
 
+  // filters: preview on the screen-sized copy, apply at full size (only the selection, if any)
+  useEffect(() => {
+    if (tool !== "filter" || !doc.current) return;
+    if (!filterId) return redraw();
+    if (!preview.current) buildPreview();
+    const p = preview.current!;
+    let fc = filtCache.current;
+    if (!fc || fc.id !== filterId || fc.src !== p.src) {
+      fc = { id: filterId, src: p.src, data: runFilter(filterId, p.src) };
+      filtCache.current = fc;
+    }
+    p.out.getContext("2d")!.putImageData(mix(p.src, fc.data, strength / 100), 0, 0);
+    redraw();
+  }, [filterId, strength, tool, size, redraw]);
+
+  const commitFilter = () => {
+    const d = doc.current;
+    const { filterId: id, strength: k, sel: s } = st.current;
+    if (!d || !id || k <= 0) return;
+    pushUndo();
+    const g = d.getContext("2d", { willReadFrequently: true })!;
+    const data = g.getImageData(0, 0, d.width, d.height);
+    const out = mix(data, runFilter(id, data), k / 100);
+    if (s) {
+      const t = newCanvas(d.width, d.height);
+      ctx2d(t).putImageData(out, 0, 0);
+      g.save();
+      g.clip(polyPath(s));
+      g.clearRect(0, 0, d.width, d.height);
+      g.drawImage(t, 0, 0);
+      g.restore();
+    } else g.putImageData(out, 0, 0);
+    preview.current = null;
+    filtCache.current = null;
+    setFilterId(null);
+    redraw();
+  };
+  const applyFilter = () => {
+    setBusy("Applying filter…");
+    // let the message paint before the (possibly slow) full-size work
+    setTimeout(() => {
+      try {
+        commitFilter();
+      } finally {
+        setBusy("");
+      }
+    }, 30);
+  };
+
+  // copy the selected area (cut to its shape, transparent outside) or the whole picture
+  const copyImage = async (onlySel: boolean) => {
+    const d = doc.current;
+    if (!d) return;
+    const s = onlySel ? st.current.sel : null;
+    let out = d;
+    if (s) {
+      const b = bbox(s);
+      const x = Math.max(0, Math.floor(b.x)), y = Math.max(0, Math.floor(b.y));
+      const w = Math.min(d.width, Math.ceil(b.x + b.w)) - x, h = Math.min(d.height, Math.ceil(b.y + b.h)) - y;
+      if (w < 1 || h < 1) return;
+      out = newCanvas(w, h);
+      const g = ctx2d(out);
+      g.translate(-x, -y);
+      g.clip(polyPath(s));
+      g.drawImage(d, 0, 0);
+    }
+    try {
+      const blob = await new Promise<Blob | null>((r) => out.toBlob(r, "image/png"));
+      if (!blob) throw new Error("encode failed");
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+      setMsg(s ? `Copied the selected area (${out.width} × ${out.height})` : "Copied the whole picture");
+    } catch (e) {
+      setMsg(`Copy failed: ${e}`);
+    }
+  };
+
   const commitText = () => {
     const d = doc.current;
     const t = text;
@@ -566,8 +731,12 @@ export default function Editor({ item, onClose, onSaved }: Props) {
   };
 
   const setTool = (t: Tool) => {
+    if (t === "rect" || t === "lasso" || t === "poly") setSelMode(t);
+    setSelFly(false);
     if (t === tool) return;
     if (tool === "adjust") commitAdjust();
+    if (tool === "filter") commitFilter();
+    filtCache.current = null;
     preview.current = null;
     if (text) commitText();
     draft.current = null;
@@ -638,6 +807,8 @@ export default function Editor({ item, onClose, onSaved }: Props) {
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const d = doc.current;
     if (!d) return;
+    setCtxMenu(null);
+    setSelFly(false);
     if (text) {
       commitText();
       return;
@@ -693,7 +864,17 @@ export default function Editor({ item, onClose, onSaved }: Props) {
         drag.current = { mode: "mosaic", ...base };
         break;
       case "text":
+        e.preventDefault(); // keep the mouse click from taking the focus away from the new text box
         setText({ x: p.x, y: p.y, value: "" });
+        break;
+      case "shape":
+        shapeDraft.current = {
+          kind: shapeKind, a: clampPt(p), b: clampPt(p), alpha: opacity / 100,
+          stroke: shBorder || shapeKind === "line" || shapeKind === "arrow" ? color : null, width: shWidth,
+          fill: shFill && (shapeKind === "rect" || shapeKind === "oval") ? fillColor : null,
+        };
+        if (!shapeDraft.current.stroke && !shapeDraft.current.fill) shapeDraft.current.stroke = color;
+        drag.current = { mode: "shape", ...base };
         break;
       case "adjust":
         break;
@@ -723,6 +904,21 @@ export default function Editor({ item, onClose, onSaved }: Props) {
           x: Math.max(0, Math.min(d.width - o.w, o.x + p.x - dg.start.x)),
           y: Math.max(0, Math.min(d.height - o.h, o.y + p.y - dg.start.y)),
         });
+      } else if (dg.mode === "shape" && shapeDraft.current) {
+        const sd = shapeDraft.current;
+        let q = p;
+        if (e.shiftKey) {
+          const dx = p.x - sd.a.x, dy = p.y - sd.a.y;
+          if (sd.kind === "rect" || sd.kind === "oval") {
+            const m = Math.max(Math.abs(dx), Math.abs(dy));
+            q = { x: sd.a.x + Math.sign(dx || 1) * m, y: sd.a.y + Math.sign(dy || 1) * m };
+          } else {
+            const ang = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+            const len = Math.hypot(dx, dy);
+            q = { x: sd.a.x + Math.cos(ang) * len, y: sd.a.y + Math.sin(ang) * len };
+          }
+        }
+        sd.b = q;
       } else if (dg.mode === "brush") {
         brushLine(dg.last, p);
       } else if (dg.mode === "mosaic") {
@@ -762,6 +958,13 @@ export default function Editor({ item, onClose, onSaved }: Props) {
       stroke.current = null;
     } else if (dg.mode === "mosaic") {
       mosaicSrc.current = null;
+    } else if (dg.mode === "shape" && shapeDraft.current && doc.current) {
+      const sd = shapeDraft.current;
+      shapeDraft.current = null;
+      if (Math.hypot(sd.b.x - sd.a.x, sd.b.y - sd.a.y) * vt.current.scale > 3) {
+        pushUndo();
+        drawShape(ctx2d(doc.current), sd);
+      }
     }
     redraw();
   };
@@ -794,6 +997,7 @@ export default function Editor({ item, onClose, onSaved }: Props) {
   const doSave = async (overwrite: boolean) => {
     if (!doc.current) return;
     commitAdjust();
+    commitFilter();
     if (text) commitText();
     setConfirm(null);
     const keep = SAVE_TYPES[item.ext];
@@ -833,6 +1037,7 @@ export default function Editor({ item, onClose, onSaved }: Props) {
     if (ctrl && k === "z" && !e.shiftKey) doUndo();
     else if (ctrl && (k === "y" || (k === "z" && e.shiftKey))) doRedo();
     else if (ctrl && k === "a") selectAll();
+    else if (ctrl && k === "c") copyImage(true);
     else if (ctrl && k === "d") setSel(null);
     else if (ctrl && k === "s") doSave(false);
     else if (ctrl && (k === "0")) fit();
@@ -844,8 +1049,13 @@ export default function Editor({ item, onClose, onSaved }: Props) {
         draft.current = null;
       } else if (tool === "crop" && crop) cropTo(crop);
       else if (tool === "adjust") commitAdjust();
+      else if (tool === "filter") applyFilter();
     } else if (k === "escape") {
-      if (confirm) setConfirm(null);
+      if (ctxMenu || selFly) {
+        setCtxMenu(null);
+        setSelFly(false);
+      } else if (confirm) setConfirm(null);
+      else if (tool === "filter" && filterId) setFilterId(null);
       else if (draft.current) draft.current = null;
       else if (crop) setCrop(null);
       else if (sel) setSel(null);
@@ -854,7 +1064,7 @@ export default function Editor({ item, onClose, onSaved }: Props) {
     else if (k === "[") (tool === "mosaic" ? setMbrush : setBrush)((v: number) => Math.max(2, Math.round(v / 1.2)));
     else if (k === "]") (tool === "mosaic" ? setMbrush : setBrush)((v: number) => Math.min(1000, Math.round(v * 1.2)));
     else if (!ctrl && !e.altKey) {
-      const hit = TOOLS.find((x) => x[3].toLowerCase() === k);
+      const hit = [...SEL_MODES, ...TOOLS].find((x) => x[3].toLowerCase() === k);
       if (!hit) return;
       setTool(hit[0]);
     } else return;
@@ -874,6 +1084,14 @@ export default function Editor({ item, onClose, onSaved }: Props) {
       window.removeEventListener("keyup", up, true);
     };
   }, []);
+
+  // the new text box takes the keyboard (after the click that made it has finished)
+  const textOpen = !!text;
+  useEffect(() => {
+    if (!textOpen) return;
+    const t = setTimeout(() => textRef.current?.focus(), 0);
+    return () => clearTimeout(t);
+  }, [textOpen]);
 
   // ---------- render ----------
   const textScreen = text ? { x: vt.current.ox + text.x * vt.current.scale, y: vt.current.oy + text.y * vt.current.scale } : null;
@@ -950,8 +1168,44 @@ export default function Editor({ item, onClose, onSaved }: Props) {
         {(tool === "rect" || tool === "lasso" || tool === "poly") && !sel && (
           <span className="ed-hint">
             {tool === "rect" ? "Drag to select a rectangle" : tool === "lasso" ? "Hold the mouse and draw around an area" : "Click points to draw lines; double-click, Enter or click the first point to close"}
-            {" "}· Ctrl+A select all
+            {" "}· Ctrl+A select all · Ctrl+C copy
           </span>
+        )}
+        {tool === "shape" && (
+          <>
+            <span className="ed-shapes">
+              {SHAPES.map(([k, icon, title]) => (
+                <button key={k} className={shapeKind === k ? "on" : ""} title={title} onClick={() => setShapeKind(k)}>{icon}</button>
+              ))}
+            </span>
+            <label><input type="checkbox" checked={shBorder || shapeKind === "line" || shapeKind === "arrow"}
+              disabled={shapeKind === "line" || shapeKind === "arrow"} onChange={(e) => setShBorder(e.target.checked)} /> {shapeKind === "line" || shapeKind === "arrow" ? "Line" : "Border"}</label>
+            <input type="color" value={color} onChange={(e) => setColor(e.target.value)} title="Border / line color" />
+            <label>Width <input type="range" min={1} max={120} value={shWidth} onChange={(e) => setShWidth(+e.target.value)} /> <b>{shWidth}px</b></label>
+            {(shapeKind === "rect" || shapeKind === "oval") && (
+              <>
+                <label><input type="checkbox" checked={shFill} onChange={(e) => setShFill(e.target.checked)} /> Fill</label>
+                <input type="color" value={fillColor} onChange={(e) => setFillColor(e.target.value)} title="Fill color" />
+              </>
+            )}
+            <label>Opacity <input type="range" min={5} max={100} value={opacity} onChange={(e) => setOpacity(+e.target.value)} /> <b>{opacity}%</b></label>
+            <span className="ed-hint">Drag on the picture · Shift = square / circle / straight</span>
+          </>
+        )}
+        {tool === "filter" && (
+          <div className="ed-filter-box">
+            <div className="ed-filters">
+              {FILTERS.map(([id, name]) => (
+                <button key={id} className={filterId === id ? "on" : ""} onClick={() => setFilterId(filterId === id ? null : id)}>{name}</button>
+              ))}
+            </div>
+            <div className="ed-filter-row">
+              <label>Strength <input type="range" min={0} max={100} value={strength} onChange={(e) => setStrength(+e.target.value)} /> <b>{strength}%</b></label>
+              <button className="primary" disabled={!filterId || !strength || !!busy} onClick={applyFilter}>Apply (Enter)</button>
+              <button disabled={!filterId} onClick={() => setFilterId(null)}>Cancel</button>
+              <span className="ed-hint">{busy || (sel ? "Only the selected area" : "Pick a filter to preview it")}</span>
+            </div>
+          </div>
         )}
         {tool === "adjust" && (
           <div className="ed-adj">
@@ -970,9 +1224,10 @@ export default function Editor({ item, onClose, onSaved }: Props) {
           </div>
         )}
         {tool === "hand" && <span className="ed-hint">Drag to move · mouse wheel to zoom</span>}
-        {sel && tool !== "adjust" && (
+        {sel && tool !== "adjust" && tool !== "filter" && tool !== "shape" && (
           <span className="ed-selacts">
             <span className="ed-hint">Selection:</span>
+            <button onClick={() => copyImage(true)} title="Copy only the selected area (Ctrl+C)">Copy</button>
             <button onClick={mosaicSelection} title="Pixelate the selected area (block size from the Mosaic tool)">Mosaic</button>
             <button onClick={fillSelection} title="Fill with the brush color (Delete)">Fill <i className="swatch" style={{ background: color }} /></button>
             <button onClick={() => cropTo(bbox(sel))}>Crop to selection</button>
@@ -983,6 +1238,28 @@ export default function Editor({ item, onClose, onSaved }: Props) {
 
       <div className="ed-body">
         <div className="ed-tools">
+          <div className="ed-group" onMouseLeave={() => setSelFly(false)}>
+            {(() => {
+              const m = SEL_MODES.find((x) => x[0] === selMode)!;
+              const on = tool === "rect" || tool === "lasso" || tool === "poly";
+              return (
+                <button className={on ? "on" : ""} title={`${m[2]} (${m[3]}) · right-click or ▸ for other selection tools`}
+                  onClick={() => setTool(selMode)} onContextMenu={(e) => { e.preventDefault(); setSelFly(!selFly); }}>
+                  <span className="ed-ti">{m[1]()}</span>
+                  <span className="ed-more" onClick={(e) => { e.stopPropagation(); setSelFly(!selFly); }}>▸</span>
+                </button>
+              );
+            })()}
+            {selFly && (
+              <div className="ed-flyout">
+                {SEL_MODES.map(([m, Icon, title, key]) => (
+                  <button key={m} className={tool === m ? "on" : ""} onClick={() => setTool(m)}>
+                    <span className="ed-ti"><Icon /></span>{title.split(" — ")[0]}<kbd>{key}</kbd>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
           {TOOLS.map(([t, icon, title, key]) => (
             <button key={t} className={tool === t ? "on" : ""} title={`${title} (${key})`} onClick={() => setTool(t)}>
               <span className="ed-ti">{icon}</span>
@@ -998,9 +1275,12 @@ export default function Editor({ item, onClose, onSaved }: Props) {
               const r = e.currentTarget.getBoundingClientRect();
               zoomAt(e.deltaY < 0 ? 1.15 : 1 / 1.15, e.clientX - r.left, e.clientY - r.top);
             }}
-            onContextMenu={(e) => e.preventDefault()} />
+            onContextMenu={(e) => {
+              e.preventDefault();
+              if (doc.current) setCtxMenu({ x: e.clientX, y: e.clientY });
+            }} />
           {text && textScreen && (
-            <textarea className="ed-text" autoFocus value={text.value}
+            <textarea ref={textRef} className="ed-text" autoFocus value={text.value}
               style={{
                 left: textScreen.x, top: textScreen.y, color, fontSize: fontSize * vt.current.scale,
                 fontWeight: bold ? 700 : 400, WebkitTextStroke: outline ? `${Math.max(0.5, (fontSize / 16) * vt.current.scale)}px #000` : undefined,
@@ -1018,6 +1298,19 @@ export default function Editor({ item, onClose, onSaved }: Props) {
           )}
           {err && <div className="stage-empty">{err}</div>}
         </div>
+        {ctxMenu && (
+          <div className="menu-veil ed-menu" onMouseDown={() => setCtxMenu(null)} onContextMenu={(e) => { e.preventDefault(); setCtxMenu(null); }}>
+            <div className="menu" style={{ left: Math.min(ctxMenu.x, window.innerWidth - 230), top: Math.min(ctxMenu.y, window.innerHeight - 170) }}
+              onMouseDown={(e) => e.stopPropagation()}>
+              {sel && <button onClick={() => { setCtxMenu(null); copyImage(true); }}>Copy selected area<kbd>Ctrl+C</kbd></button>}
+              <button onClick={() => { setCtxMenu(null); copyImage(false); }}>Copy whole picture{!sel && <kbd>Ctrl+C</kbd>}</button>
+              <hr />
+              <button onClick={() => { setCtxMenu(null); selectAll(); }}>Select all<kbd>Ctrl+A</kbd></button>
+              {sel && <button onClick={() => { setCtxMenu(null); setSel(null); }}>Deselect<kbd>Ctrl+D</kbd></button>}
+              {sel && <button onClick={() => { setCtxMenu(null); cropTo(bbox(sel)); }}>Crop to selection</button>}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

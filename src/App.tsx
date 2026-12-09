@@ -7,18 +7,12 @@ import { Entry, Item, Meta, Place, SortKey, View, bucket, fmtDur, fmtSize, infoS
 import { clearVideoQueue } from "./videoThumbs";
 import Tree from "./Tree";
 import FileView from "./FileView";
-import Stage from "./Stage";
+import Stage, { FitMode } from "./Stage";
+import { THEMES, applyTheme } from "./themes";
 import Editor from "./Editor";
-import { IBack, IEdit, IFull, IFwd, IInfo, IRefresh, IShuffle, ISortAsc, ISortDesc, IUp } from "./icons";
+import { IBack, IEdit, IFull, IFwd, IInfo, IRefresh, ISettings, IShuffle, ISortAsc, ISortDesc, IUp } from "./icons";
 import "./App.css";
 
-const PRESETS: [string, number][] = [
-  ["Huge thumbnails", 640],
-  ["Extra large thumbnails", 400],
-  ["Large thumbnails", 256],
-  ["Medium thumbnails", 160],
-  ["Small thumbnails", 96],
-];
 const SORTS: [SortKey, string][] = [
   ["name", "Name"],
   ["modified", "Date modified"],
@@ -29,6 +23,43 @@ const SORTS: [SortKey, string][] = [
   ["shuffle", "Shuffled"],
 ];
 type ClipFiles = { paths: string[]; cut: boolean };
+const FITS: [FitMode, string][] = [
+  ["fit", "Fit whole picture"],
+  ["original", "Original size (100%)"],
+  ["fitH", "Fit height"],
+  ["fitW", "Fit width"],
+];
+
+// little picture shown under the cursor while dragging files out
+async function dragIcon(n: number): Promise<number[]> {
+  const c = document.createElement("canvas");
+  c.width = c.height = 72;
+  const g = c.getContext("2d")!;
+  const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#3d8bfd";
+  g.fillStyle = accent;
+  g.beginPath();
+  g.roundRect(6, 10, 54, 54, 9);
+  g.fill();
+  g.fillStyle = "#fff";
+  g.fillRect(19, 22, 28, 30);
+  g.fillStyle = accent;
+  g.beginPath();
+  g.moveTo(22, 48); g.lineTo(30, 36); g.lineTo(36, 44); g.lineTo(40, 39); g.lineTo(44, 48); g.closePath();
+  g.fill();
+  if (n > 1) {
+    g.fillStyle = "#e5484d";
+    g.beginPath();
+    g.arc(56, 16, 14, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = "#fff";
+    g.font = "bold 14px Segoe UI";
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.fillText(n > 99 ? "99+" : String(n), 56, 16.5);
+  }
+  const blob = await new Promise<Blob | null>((r) => c.toBlob(r, "image/png"));
+  return blob ? Array.from(new Uint8Array(await blob.arrayBuffer())) : [];
+}
 type Menu = { x: number; y: number; item: Item | null; canPaste: boolean; stage?: boolean };
 const APP_LABEL = `Random Image Viewer ${__APP_VERSION__.replace(/\.0$/, "")}`;
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
@@ -113,6 +144,9 @@ export default function App() {
   const [menu, setMenu] = useState<Menu | null>(null);
   const [notice, setNotice] = useState("");
   const [props, setProps] = useState<Item | null>(null);
+  const [fsFit, setFsFit] = useState<FitMode>(() => load("fsFit", "fit"));
+  const [theme, setTheme] = useState<string>(() => load("theme", "graphite"));
+  const [settings, setSettings] = useState(false);
   const anchor = useRef<string | null>(null);
   const stageKeys = useRef<((e: KeyboardEvent) => boolean) | null>(null);
 
@@ -122,12 +156,20 @@ export default function App() {
   const hist = useRef<{ back: string[]; fwd: string[] }>({ back: [], fwd: [] });
   const filesRef = useRef<HTMLDivElement>(null);
   const placesRef = useRef<Place[]>([]);
+  const dropRef = useRef<(paths: string[], pos: { x: number; y: number }) => void>(() => {});
+  const sideRef = useRef<(b: number) => void>(() => {});
+  const dragOut = useRef<string[] | null>(null);
 
   useEffect(() => save("view", view), [view]);
   useEffect(() => save("thumb", thumb), [thumb]);
   useEffect(() => save("sortKey", sortKey), [sortKey]);
   useEffect(() => save("sortDesc", sortDesc), [sortDesc]);
   useEffect(() => save("picData", picData), [picData]);
+  useEffect(() => save("fsFit", fsFit), [fsFit]);
+  useEffect(() => {
+    applyTheme(theme);
+    save("theme", theme);
+  }, [theme]);
 
   const selectPaths = useCallback((paths: string[], focus?: string) => {
     setSels(new Set(paths));
@@ -222,13 +264,20 @@ export default function App() {
       loadDir(pics ? pics.path : "");
     })();
     const un = getCurrentWebview().onDragDropEvent((e) => {
-      if (e.payload.type === "drop" && e.payload.paths.length) openPath(e.payload.paths[0]);
+      if (e.payload.type === "drop" && e.payload.paths.length) dropRef.current(e.payload.paths, e.payload.position);
+    });
+    // side buttons come from Windows directly (the webview doesn't pass them on)
+    const unSide = listen<string>("side-button", (e) => sideRef.current(e.payload === "back" ? 3 : 4));
+    const unDrag = listen<boolean>("drag-done", () => {
+      dragOut.current = null;
     });
     // another picture double-clicked in Explorer while the app is open
     const unOpen = listen<string>("open-path", (e) => openPath(e.payload));
     return () => {
       un.then((f) => f());
       unOpen.then((f) => f());
+      unSide.then((f) => f());
+      unDrag.then((f) => f());
     };
   }, [loadDir, openPath]);
 
@@ -368,8 +417,14 @@ export default function App() {
       setSels(n);
       setSelPath(path);
       anchor.current = path;
+    } else if (selsRef.current.has(path) && selsRef.current.size > 1) {
+      // like Explorer: a plain click inside a multi-selection collapses it on release (unless it was dragged)
+      setSelPath(path);
+      anchor.current = path;
+      collapseTo.current = path;
     } else selectPaths([path]);
   }, [selectPaths]);
+  const collapseTo = useRef<string | null>(null);
   const onBlank = useCallback(() => selectPaths([]), [selectPaths]);
 
   // ---------- clipboard (shared with Windows Explorer) ----------
@@ -433,6 +488,61 @@ export default function App() {
     }
   };
 
+  // drag files: press on an item and move 6 px -> real Windows drag (other apps, Explorer, or our own folders)
+  const press = useRef<{ x: number; y: number; path: string } | null>(null);
+  const onFilesMouseDown = (e: React.MouseEvent) => {
+    const el = (e.target as HTMLElement).closest<HTMLElement>("[data-path]");
+    press.current = e.button === 0 && el ? { x: e.clientX, y: e.clientY, path: el.dataset.path! } : null;
+  };
+  const onFilesMouseMove = async (e: React.MouseEvent) => {
+    const pr = press.current;
+    if (!pr || !(e.buttons & 1) || Math.hypot(e.clientX - pr.x, e.clientY - pr.y) < 6) return;
+    press.current = null;
+    collapseTo.current = null;
+    const list = sortedRef.current;
+    const paths = selsRef.current.has(pr.path) ? list.filter((i) => selsRef.current.has(i.path)).map((i) => i.path) : [pr.path];
+    dragOut.current = paths;
+    try {
+      await invoke("start_drag", { paths, icon: await dragIcon(paths.length) });
+    } catch (err) {
+      dragOut.current = null;
+      setNotice(`Drag failed: ${err}`);
+    }
+  };
+
+  const folderAt = (x: number, y: number): string | null => {
+    const el = document.elementFromPoint(x, y) as HTMLElement | null;
+    const tn = el?.closest<HTMLElement>("[data-dir]");
+    if (tn?.dataset.dir) return tn.dataset.dir;
+    const fi = el?.closest<HTMLElement>("[data-path]");
+    const it = fi && sortedRef.current.find((i) => i.path === fi.dataset.path);
+    return it && it.kind === "dir" ? it.path : null;
+  };
+  const same = (a: string, b: string) => normPath(a).toLowerCase() === normPath(b).toLowerCase();
+  dropRef.current = async (paths, pos) => {
+    const dpr = window.devicePixelRatio || 1;
+    const internal = dragOut.current !== null;
+    const dest = folderAt(pos.x / dpr, pos.y / dpr);
+    if (!dest) {
+      if (!internal) openPath(paths[0]);
+      return;
+    }
+    const todo = paths.filter((p) => !same(p, dest) && !same(parentOf(p), dest));
+    if (!todo.length) return;
+    // our own files: move (Ctrl = copy); files from other apps: copy
+    const mv = internal && !(await invoke<boolean>("ctrl_down"));
+    setNotice(`${mv ? "Moving" : "Copying"} ${plural(todo.length)}…`);
+    let made: string[] = [];
+    try {
+      made = await invoke<string[]>("paste_files", { dest, paths: todo, mv });
+      setNotice(`${mv ? "Moved" : "Copied"} ${plural(made.length)} to ${dest}`);
+    } catch (err) {
+      setNotice(String(err));
+    }
+    const cur = cwdRef.current;
+    if (cur !== null) loadDir(cur, same(cur, dest) ? made : []);
+  };
+
   const shuffle = () => {
     setSeed((Math.random() * 2 ** 32) >>> 0);
     setSortKey("shuffle");
@@ -489,6 +599,10 @@ export default function App() {
   const keyRef = useRef<(e: KeyboardEvent) => void>(() => {});
   keyRef.current = (e: KeyboardEvent) => {
     if (e.defaultPrevented || editItem) return;
+    if (settings) {
+      if (e.key === "Escape") setSettings(false);
+      return;
+    }
     if (props) {
       if (e.key === "Escape" || e.key === "Enter") setProps(null);
       e.preventDefault();
@@ -553,9 +667,12 @@ export default function App() {
     e.preventDefault();
   };
   // mouse side buttons: back / forward (fullscreen: previous / next picture)
-  const sideRef = useRef<(b: number) => void>(() => {});
+  const sideAt = useRef(0);
   sideRef.current = (b: number) => {
-    if (editItem || menu || props) return;
+    const now = performance.now();
+    if (now - sideAt.current < 250) return; // the same click can arrive twice (Windows + page)
+    sideAt.current = now;
+    if (editItem || menu || props || settings) return;
     if (fs) step(b === 3 ? -1 : 1);
     else if (b === 3) back();
     else fwd();
@@ -569,10 +686,16 @@ export default function App() {
       e.preventDefault();
       if (e.type === "mouseup") sideRef.current(e.button);
     };
-    // clicked buttons/sliders must not keep focus (Space/arrows belong to the viewer)
+    // clicked buttons/sliders must not keep focus (Space/arrows belong to the viewer); text boxes keep it
     const blur = () => {
       const a = document.activeElement as HTMLElement | null;
-      if (a && a !== document.body && !(a.tagName === "INPUT" && (a as HTMLInputElement).type === "text") && a.tagName !== "SELECT") a.blur();
+      const typing = a && (a.tagName === "TEXTAREA" || a.tagName === "SELECT" || (a.tagName === "INPUT" && ["text", "color", "number"].includes((a as HTMLInputElement).type)));
+      if (a && a !== document.body && !typing) a.blur();
+      // a plain click inside a multi-selection that was not dragged: keep just that item
+      if (collapseTo.current) {
+        selectPaths([collapseTo.current]);
+        collapseTo.current = null;
+      }
     };
     // no browser menu, except in text fields
     const ctx = (e: MouseEvent) => {
@@ -595,6 +718,29 @@ export default function App() {
     };
   }, []);
 
+  // Shift + mouse wheel over the file list = thumbnail size
+  const thumbRef = useRef(thumb);
+  thumbRef.current = thumb;
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const paneFiles = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = paneFiles.current;
+    if (!el) return;
+    const wheel = (e: WheelEvent) => {
+      if (!e.shiftKey || viewRef.current !== "thumbs") return;
+      e.preventDefault();
+      const d = e.deltaY || e.deltaX;
+      if (!d) return;
+      const t = thumbRef.current;
+      const r8 = (v: number) => Math.round(v / 8) * 8;
+      const n = d < 0 ? Math.max(t + 8, r8(t * 1.12)) : Math.min(t - 8, r8(t / 1.12));
+      setThumb(Math.max(64, Math.min(800, n)));
+    };
+    el.addEventListener("wheel", wheel, { passive: false });
+    return () => el.removeEventListener("wheel", wheel);
+  }, []);
+
   useEffect(() => {
     if (!notice) return;
     const t = setTimeout(() => setNotice(""), 5000);
@@ -602,15 +748,6 @@ export default function App() {
   }, [notice]);
 
   // ---------- render ----------
-  const viewValue = view !== "thumbs" ? view : PRESETS.reduce((best, p) => (Math.abs(p[1] - thumb) < Math.abs(best[1] - thumb) ? p : best))[0];
-  const onViewChange = (v: string) => {
-    if (v === "list" || v === "details") return setView(v);
-    const p = PRESETS.find((x) => x[0] === v);
-    if (p) {
-      setThumb(p[1]);
-      setView("thumbs");
-    }
-  };
   const px = bucket(view === "thumbs" ? thumb * (window.devicePixelRatio || 1) : 128);
   const nPics = media.filter((m) => m.kind === "image").length;
   const nVids = media.length - nPics;
@@ -640,13 +777,14 @@ export default function App() {
         <div className="groups">
           <div className="group">
             <div className="gbody">
-              <select value={viewValue} onChange={(e) => { onViewChange(e.target.value); e.currentTarget.blur(); }}>
-                {PRESETS.map(([n]) => <option key={n} value={n}>{n}</option>)}
+              <select value={view} onChange={(e) => { setView(e.target.value as View); e.currentTarget.blur(); }}
+                title="Thumbnail size: Shift + mouse wheel over the files">
+                <option value="thumbs">Thumbnails</option>
                 <option value="list">List</option>
                 <option value="details">Details</option>
               </select>
               <input type="range" className="size" min={64} max={800} step={8} value={thumb} disabled={view !== "thumbs"}
-                onChange={(e) => setThumb(+e.target.value)} title="Thumbnail size" />
+                onChange={(e) => setThumb(+e.target.value)} title="Thumbnail size (Shift + mouse wheel)" />
               <span className="sizev">{thumb}px</span>
             </div>
             <div className="glabel">Layout</div>
@@ -692,6 +830,14 @@ export default function App() {
             </div>
             <div className="glabel">View</div>
           </div>
+          <div className="group">
+            <div className="gbody">
+              <button className="rb" onClick={() => setSettings(true)} title="Settings: app theme">
+                <ISettings /><span>Settings</span>
+              </button>
+            </div>
+            <div className="glabel">App</div>
+          </div>
         </div>
       </div>
 
@@ -704,7 +850,7 @@ export default function App() {
           setTreeW(w);
           if (done) save("treeW", w);
         }} />
-        <div className="pane-files">
+        <div className="pane-files" ref={paneFiles} onMouseDownCapture={onFilesMouseDown} onMouseMove={onFilesMouseMove}>
           {error && <div className="error">{error}</div>}
           <FileView items={sorted} meta={meta} view={view} thumb={thumb} gen={gen} picData={picData} selPath={selPath}
             sels={sels} cut={cutSet} onBlank={onBlank} onContext={openMenu}
@@ -720,7 +866,7 @@ export default function App() {
         <div className="pane-preview" style={{ width: prevW }}>
           <Stage item={sel} meta={sel ? meta[sel.path] : undefined} picData={picData} fs={fs} index={mediaIdx} total={media.length}
             px={px} gen={gen} onPrev={() => step(-1)} onNext={() => step(1)} onToggleFs={toggleFs} onMeta={updateMeta}
-            onWheel={onStageWheel} keysRef={stageKeys} onContext={openStageMenu} notice={notice} />
+            onWheel={onStageWheel} keysRef={stageKeys} onContext={openStageMenu} notice={notice} fit={fsFit} />
         </div>
       </div>
 
@@ -744,6 +890,15 @@ export default function App() {
               <button onClick={() => edit(menu.item)} disabled={menu.item.kind !== "image"}>Edit<kbd>Ctrl+E</kbd></button>
               <hr />
               <button onClick={() => setProps(menu.item)}>{menu.item.kind === "image" ? "Image" : "Video"} properties<kbd>Alt+Enter</kbd></button>
+              {fs && menu.item.kind === "image" && <>
+                <hr />
+                <div className="menu-label">Default display size</div>
+                {FITS.map(([k, label]) => (
+                  <button key={k} className={fsFit === k ? "checked" : ""} onClick={() => setFsFit(k)}>
+                    <span className="mcheck">{fsFit === k ? "✓" : ""}</span>{label}
+                  </button>
+                ))}
+              </>}
             </>}
             {!menu.stage && <>
             {menu.item?.kind === "dir" && <button onClick={() => go(menu.item!.path)}>Open</button>}
@@ -760,6 +915,28 @@ export default function App() {
             {menu.item && menu.item.kind !== "dir" && <button onClick={() => setProps(menu.item)}>Properties<kbd>Alt+Enter</kbd></button>}
             <button onClick={refresh}>Refresh<kbd>F5</kbd></button>
             </>}
+          </div>
+        </div>
+      )}
+
+      {settings && (
+        <div className="dlg-veil" onMouseDown={() => setSettings(false)}>
+          <div className="dlg settings" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="dlg-title">Settings</div>
+            <div className="set-label">Theme</div>
+            <div className="themes">
+              {THEMES.map((t) => (
+                <button key={t.id} className={"theme-card" + (theme === t.id ? " on" : "")} onClick={() => setTheme(t.id)}>
+                  <span className="theme-prev">
+                    {t.swatch.map((c, i) => <i key={i} style={{ background: c }} />)}
+                  </span>
+                  <span>{t.name}</span>
+                </button>
+              ))}
+            </div>
+            <div className="dlg-btns">
+              <button className="primary" onClick={() => setSettings(false)}>Close</button>
+            </div>
           </div>
         </div>
       )}

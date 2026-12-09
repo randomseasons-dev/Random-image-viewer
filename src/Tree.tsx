@@ -32,7 +32,7 @@ function Node({ name, path, depth, cwd, onOpen, icon, fixedKids, startOpen }: No
   const empty = !fixedKids && kids !== null && kids.length === 0;
   return (
     <>
-      <div className={"tn" + (cwd === path ? " cur" : "")} style={{ paddingLeft: 6 + depth * 14 }}
+      <div className={"tn" + (cwd === path ? " cur" : "")} style={{ paddingLeft: 6 + depth * 14 }} data-dir={path || undefined}
         onClick={() => onOpen(path)} title={path || name}>
         <span className="tw" onClick={(e) => { e.stopPropagation(); toggle(); }}>
           {empty ? "" : open ? "▾" : "▸"}

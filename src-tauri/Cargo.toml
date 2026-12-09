@@ -1,6 +1,6 @@
 [package]
 name = "picture-viewer"
-version = "1.4.0"
+version = "1.5.0"
 description = "Random Image Viewer"
 authors = ["Dong Nguyen"]
 edition = "2021"
@@ -21,10 +21,11 @@ imagesize = "0.13"
 percent-encoding = "2"
 dirs = "6"
 tauri-plugin-single-instance = "2"
+drag = "2.1.1"
 
 [target."cfg(windows)".dependencies]
 clipboard-win = "5"
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Foundation"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [profile.release]
 opt-level = 3

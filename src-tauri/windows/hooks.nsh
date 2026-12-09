@@ -83,6 +83,10 @@
   WriteRegStr SHCTX "Software\RegisteredApplications" "Random Image Viewer" "Software\RandomSeasons\PictureViewer\Capabilities"
   WriteRegStr SHCTX "Software\Classes\Applications\${MAINBINARYNAME}.exe\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+  ; every install asks; Windows only lets the user set defaults, so "Yes" opens the app's Default apps page
+  MessageBox MB_YESNO|MB_ICONQUESTION "Open all supported picture types with Random Image Viewer?$\r$\n$\r$\nWindows will show its Default apps page for Random Image Viewer: click $\"Set default$\" at the top to finish." /SD IDNO IDNO pv_nodefault
+  ExecShell "open" "ms-settings:defaultapps?registeredAppUser=Random%20Image%20Viewer"
+  pv_nodefault:
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

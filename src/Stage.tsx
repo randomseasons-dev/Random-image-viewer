@@ -19,22 +19,28 @@ type Props = {
   onWheel: (dy: number) => void;
   onContext: (e: React.MouseEvent) => void;
   notice: string;
+  /** fullscreen default display size */
+  fit: FitMode;
   /** set by Stage: fullscreen key handler, returns true when it used the key (zoom / pan) */
   keysRef: React.MutableRefObject<((e: KeyboardEvent) => boolean) | null>;
 };
 
-// fullscreen zoom, relative to "fit to screen" (100 %)
-const ZOOMS = Array.from({ length: 12 }, (_, i) => (i + 1) * 0.25); // 25 % .. 300 %
-type Zoom = { z: number; x: number; y: number };
-const FIT: Zoom = { z: 1, x: 0, y: 0 };
+export type FitMode = "fit" | "original" | "fitH" | "fitW";
 
-function StageImage({ item, px, gen, onMeta }: { item: Item; px: number; gen: number; onMeta: Props["onMeta"] }) {
+// fullscreen zoom = TRUE ratio to the picture's own pixels (100 % = one picture pixel per screen pixel).
+// Limits come from the picture, never the screen: 25 % .. 300 %; the default size (Space) is always allowed.
+const STEPS = Array.from({ length: 12 }, (_, i) => (i + 1) * 0.25);
+type Zoom = { r: number | null; x: number | null; y: number | null }; // null = default size / default position
+const DEFAULT: Zoom = { r: null, x: null, y: null };
+
+function StageImage({ item, px, gen, onMeta, style }: { item: Item; px: number; gen: number; onMeta: Props["onMeta"]; style?: React.CSSProperties }) {
   const [loaded, setLoaded] = useState(false);
   const [err, setErr] = useState(false);
+  const sized = style ? " sized" : "";
   return (
     <>
-      {!loaded && !err && <img className="stage-img ph" src={thumbSrc(item, px, gen)} draggable={false} />}
-      <img className={"stage-img" + (loaded ? "" : " loading")} src={fullSrc(item)} draggable={false}
+      {!loaded && !err && <img className={"stage-img ph" + sized} style={style} src={thumbSrc(item, px, gen)} draggable={false} />}
+      <img className={"stage-img" + sized + (loaded ? "" : " loading")} style={style} src={fullSrc(item)} draggable={false}
         onLoad={(e) => {
           setLoaded(true);
           onMeta(item.path, { w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight });
@@ -48,8 +54,9 @@ function StageImage({ item, px, gen, onMeta }: { item: Item; px: number; gen: nu
 export default function Stage(p: Props) {
   const { item, fs } = p;
   const [ui, setUi] = useState(true);
-  const [zoom, setZoom] = useState<Zoom>(FIT);
+  const [zoom, setZoom] = useState<Zoom>(DEFAULT);
   const [dragging, setDragging] = useState(false);
+  const [box, setBox] = useState({ W: 0, H: 0 });
   const stageRef = useRef<HTMLDivElement>(null);
   const hover = useRef(false);
   const timer = useRef(0);
@@ -70,59 +77,90 @@ export default function Stage(p: Props) {
     if (!h) poke();
   }, [poke]);
 
-  // back to fit when the picture changes or fullscreen ends
-  useEffect(() => setZoom(FIT), [item?.path, fs]);
-
-  // keep the picture edges from leaving the screen edges
-  const clamp = useCallback((v: Zoom): Zoom => {
+  useEffect(() => {
     const el = stageRef.current;
-    if (!el) return v;
-    const W = el.clientWidth, H = el.clientHeight;
-    const nw = p.meta?.w || W, nh = p.meta?.h || H;
-    const s = Math.min(W / nw, H / nh);
-    const mx = Math.max(0, (nw * s * v.z - W) / 2), my = Math.max(0, (nh * s * v.z - H) / 2);
-    return { z: v.z, x: Math.max(-mx, Math.min(mx, v.x)), y: Math.max(-my, Math.min(my, v.y)) };
-  }, [p.meta?.w, p.meta?.h]);
+    if (!el) return;
+    const ro = new ResizeObserver(() => setBox({ W: el.clientWidth, H: el.clientHeight }));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
-  const zoomTo = (z: number) => {
-    setZoom((c) => clamp({ z, x: (c.x * z) / c.z, y: (c.y * z) / c.z })); // keep the same spot centred
+  // back to the default size when the picture, fullscreen or the default size changes
+  useEffect(() => setZoom(DEFAULT), [item?.path, fs, p.fit]);
+
+  // ----- geometry (CSS px) -----
+  const dpr = window.devicePixelRatio || 1;
+  const { W, H } = box;
+  const nw = p.meta?.w ?? 0, nh = p.meta?.h ?? 0;
+  const geo = fs && item?.kind === "image" && nw > 0 && nh > 0 && W > 0 && H > 0;
+  const defScale = !geo ? 1 : p.fit === "original" ? 1 / dpr : p.fit === "fitH" ? H / nh : p.fit === "fitW" ? W / nw : Math.min(W / nw, H / nh);
+  const view = (z: Zoom) => {
+    const scale = z.r !== null ? z.r / dpr : defScale;
+    const dw = nw * scale, dh = nh * scale;
+    const mx = Math.max(0, (dw - W) / 2), my = Math.max(0, (dh - H) / 2);
+    // default position: Fit width starts at the top, Fit height at the left, otherwise centred
+    const x0 = z.x ?? (z.r === null && p.fit === "fitH" ? mx : 0);
+    const y0 = z.y ?? (z.r === null && p.fit === "fitW" ? my : 0);
+    return { scale, dw, dh, mx, my, x: Math.max(-mx, Math.min(mx, x0)), y: Math.max(-my, Math.min(my, y0)) };
+  };
+  const v = view(zoom);
+  const ratio = v.scale * dpr;
+  const bigger = geo && (v.dw > W + 0.5 || v.dh > H + 0.5);
+
+  // zoom to true ratio r, keeping the point (cx, cy) (from the stage centre) where it is
+  const zoomTo = (r: number, cx = 0, cy = 0) => {
+    if (!geo) return;
+    const a = view(zoom);
+    const k = r / dpr / a.scale;
+    setZoom({ r, x: (a.x - cx) * k + cx, y: (a.y - cy) * k + cy });
     poke();
   };
+  const zoomStep = (dir: 1 | -1, cx = 0, cy = 0) => {
+    const next = dir > 0 ? STEPS.find((z) => z > ratio + 1e-6) : [...STEPS].reverse().find((z) => z < ratio - 1e-6);
+    if (next !== undefined) zoomTo(next, cx, cy);
+  };
+
   p.keysRef.current = (e: KeyboardEvent) => {
     if (!fs || item?.kind !== "image") return false;
     const k = e.key;
     if (k === "+" || k === "=" || e.code === "NumpadAdd") {
-      zoomTo(ZOOMS.find((z) => z > zoom.z + 1e-6) ?? zoom.z);
+      zoomStep(1);
       return true;
     }
     if (k === "-" || k === "_" || e.code === "NumpadSubtract") {
-      zoomTo([...ZOOMS].reverse().find((z) => z < zoom.z - 1e-6) ?? zoom.z);
+      zoomStep(-1);
       return true;
     }
     if (k === " ") {
-      setZoom(FIT);
+      setZoom(DEFAULT);
       poke();
       return true;
     }
-    // zoomed: arrows move around the picture; in fit mode they change the picture
-    if (zoom.z !== 1 && k.startsWith("Arrow")) {
-      const el = stageRef.current;
-      const dx = Math.max(60, (el?.clientWidth ?? 800) * 0.1), dy = Math.max(60, (el?.clientHeight ?? 600) * 0.1);
-      const mv = { ArrowLeft: [dx, 0], ArrowRight: [-dx, 0], ArrowUp: [0, dy], ArrowDown: [0, -dy] }[k];
-      if (mv) setZoom((c) => clamp({ z: c.z, x: c.x + mv[0], y: c.y + mv[1] }));
+    // arrows change pictures at the default size (even when it is bigger than the screen);
+    // after zooming they only move the picture, where it is bigger than the screen
+    if (k.startsWith("Arrow") && zoom.r !== null) {
+      const dx = Math.max(60, W * 0.1), dy = Math.max(60, H * 0.1);
+      const mv: Record<string, [number, number]> = { ArrowLeft: [dx, 0], ArrowRight: [-dx, 0], ArrowUp: [0, dy], ArrowDown: [0, -dy] };
+      const m = mv[k];
+      if (m) setZoom((c) => {
+        const a = view(c);
+        return { ...c, x: a.x + (v.dw > W ? m[0] : 0), y: a.y + (v.dh > H ? m[1] : 0) };
+      });
       return true;
     }
     return false;
   };
 
-  // drag to move a zoomed picture
+  // drag a picture that is bigger than the screen
   const onPointerDown = (e: React.PointerEvent) => {
-    if (!fs || zoom.z === 1 || e.button !== 0 || !(e.target as HTMLElement).classList.contains("stage-img")) return;
+    if (!bigger || e.button !== 0 || !(e.target as HTMLElement).classList.contains("stage-img")) return;
     const el = e.currentTarget as HTMLElement;
-    const x0 = e.clientX, y0 = e.clientY, start = zoom;
+    const x0 = e.clientX, y0 = e.clientY;
+    const a = view(zoom);
+    const start = { ...zoom, x: a.x, y: a.y };
     el.setPointerCapture(e.pointerId);
     setDragging(true);
-    const move = (ev: PointerEvent) => setZoom(clamp({ z: start.z, x: start.x + ev.clientX - x0, y: start.y + ev.clientY - y0 }));
+    const move = (ev: PointerEvent) => setZoom({ ...start, x: start.x + ev.clientX - x0, y: start.y + ev.clientY - y0 });
     const up = () => {
       setDragging(false);
       el.removeEventListener("pointermove", move);
@@ -134,23 +172,37 @@ export default function Stage(p: Props) {
     el.addEventListener("pointercancel", up);
   };
 
+  const onWheel = (e: React.WheelEvent) => {
+    if (!fs || (e.target as HTMLElement).closest(".vp-controls")) return;
+    if (e.shiftKey && item?.kind === "image") {
+      // Shift + wheel = zoom around the mouse (Windows turns Shift+wheel into a sideways scroll)
+      const d = e.deltaY || e.deltaX;
+      const r = e.currentTarget.getBoundingClientRect();
+      if (d) zoomStep(d < 0 ? 1 : -1, e.clientX - r.left - r.width / 2, e.clientY - r.top - r.height / 2);
+      return;
+    }
+    p.onWheel(e.deltaY);
+  };
+
+  const imgStyle: React.CSSProperties | undefined = geo
+    ? { left: (W - v.dw) / 2 + v.x, top: (H - v.dh) / 2 + v.y, width: v.dw, height: v.dh }
+    : undefined;
   const showUi = !fs || ui;
-  const zoomed = fs && item?.kind === "image" && zoom.z !== 1;
   const media = item && item.kind !== "dir";
 
   return (
-    <div ref={stageRef} className={"stage" + (fs ? " fs" : "") + (showUi ? "" : " idle") + (zoomed ? " zoomed" : "") + (dragging ? " dragging" : "")}
+    <div ref={stageRef} className={"stage" + (fs ? " fs" : "") + (showUi ? "" : " idle") + (bigger ? " pannable" : "") + (dragging ? " dragging" : "")}
       onMouseMove={poke} onPointerDown={onPointerDown}
       onContextMenu={(e) => media && !(e.target as HTMLElement).closest(".vp-controls, .fs-top, .fs-nav") && p.onContext(e)}
-      onWheel={(e) => fs && !(e.target as HTMLElement).closest(".vp-controls") && p.onWheel(e.deltaY)}
+      onWheel={onWheel}
       onDoubleClick={(e) => item?.kind === "image" && (e.target as HTMLElement).classList.contains("stage-img") && p.onToggleFs()}>
       {!item && <div className="stage-empty">Select a picture or video</div>}
       {item?.kind === "dir" && (
         <div className="stage-empty"><IFolder size={96} /><div>{item.name}</div></div>
       )}
       {item?.kind === "image" && (
-        <div className="stage-zoom" style={zoomed ? { transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.z})` } : undefined}>
-          <StageImage key={item.path} item={item} px={p.px} gen={p.gen} onMeta={p.onMeta} />
+        <div className="stage-zoom">
+          <StageImage key={item.path} item={item} px={p.px} gen={p.gen} onMeta={p.onMeta} style={imgStyle} />
         </div>
       )}
       {item?.kind === "video" && (
@@ -172,7 +224,7 @@ export default function Stage(p: Props) {
       {fs && (
         <>
           <div className={"fs-top" + (showUi ? "" : " hide")} onMouseEnter={() => onHover(true)} onMouseLeave={() => onHover(false)}>
-            <span className="fs-count">{p.index + 1} / {p.total}{item?.kind === "image" ? ` · ${Math.round(zoom.z * 100)}%` : ""}</span>
+            <span className="fs-count">{p.index + 1} / {p.total}{geo ? ` · ${Math.round(ratio * 100)}%` : ""}</span>
             <button title="Exit fullscreen (Esc)" onClick={p.onToggleFs}><IClose /></button>
           </div>
           {p.total > 1 && (
