@@ -79,7 +79,7 @@ pub fn clipboard_files() -> ClipFiles {
 }
 
 /// `dir\stem<suffix>.ext`, then `dir\stem<suffix> (2).ext`, ... — first name that does not exist
-fn free_name(dir: &Path, file_name: &str, suffix: &str) -> PathBuf {
+pub(crate) fn free_name(dir: &Path, file_name: &str, suffix: &str) -> PathBuf {
     let p = Path::new(file_name);
     let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();

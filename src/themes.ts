@@ -21,55 +21,71 @@ type Theme = {
   notice: string;
 };
 
-const LIST: Theme[] = [
+// soft, muted colours: every part a related shade, nothing loud
+const LIST: (Theme & { note: string })[] = [
   {
-    id: "graphite", name: "Graphite", ribbon: "#1f2227", tree: "#1c1f24", bg: "#17191d", preview: "#0f1012",
-    status: "#1f2227", statusText: "#959ca7", accent: "#3d8bfd", text: "#e4e7eb", muted: "#959ca7", line: "#343941",
-    btn: "#272b31", btnHover: "#323740", menu: "#262a30", notice: "#9be3b8",
+    id: "graphite", name: "Graphite", note: "Soft charcoal, quiet blue",
+    ribbon: "#26282c", tree: "#222427", bg: "#1c1d20", preview: "#131416",
+    status: "#2a2c31", statusText: "#b4b8be", accent: "#7f9bbd", text: "#e3e4e6", muted: "#9a9ea5", line: "#35383d",
+    btn: "#2f3237", btnHover: "#393c42", menu: "#2a2c31", notice: "#c9d3a6",
   },
   {
-    id: "daylight", name: "Daylight", light: true, ribbon: "#e6eef9", tree: "#f6f3ec", bg: "#ffffff", preview: "#2b2f36",
-    status: "#2f6fdb", statusText: "#e8f0ff", accent: "#2f6fdb", text: "#1d2329", muted: "#66707c", line: "#d3d9e1",
-    btn: "#ffffff", btnHover: "#e9eef5", menu: "#ffffff", notice: "#ffffff",
+    id: "linen", name: "Linen", light: true, note: "Warm paper, clay accents",
+    ribbon: "#ebe5da", tree: "#f2ede5", bg: "#f8f5f0", preview: "#2d2a26",
+    status: "#ddd4c6", statusText: "#4d463d", accent: "#a87c5f", text: "#2f2a25", muted: "#7c7266", line: "#ddd5c9",
+    btn: "#fbf9f5", btnHover: "#efe8dd", menu: "#fbf9f5", notice: "#6d5a3f",
   },
   {
-    id: "midnight", name: "Midnight", ribbon: "#151d3a", tree: "#10162d", bg: "#0b1022", preview: "#05070f",
-    status: "#222d63", statusText: "#c3ccf5", accent: "#6c8cff", text: "#dfe6ff", muted: "#8a95c0", line: "#263056",
-    btn: "#1d2648", btnHover: "#28335e", menu: "#18203f", notice: "#a6f0c6",
+    id: "mist", name: "Mist", light: true, note: "Pale grey-green, calm",
+    ribbon: "#e2e7e3", tree: "#ebefec", bg: "#f5f7f5", preview: "#272b29",
+    status: "#d3dbd5", statusText: "#3f4b44", accent: "#6a8b7a", text: "#26302b", muted: "#6e7b74", line: "#d2dad5",
+    btn: "#fafbfa", btnHover: "#e6ebe8", menu: "#fafbfa", notice: "#4f6a5b",
   },
   {
-    id: "forest", name: "Forest", ribbon: "#1e3126", tree: "#2a3322", bg: "#151c17", preview: "#0b0f0c",
-    status: "#3b5b2e", statusText: "#e4f0d8", accent: "#5cbf7f", text: "#e3eee5", muted: "#97ad9c", line: "#34473a",
-    btn: "#283a2e", btnHover: "#33493a", menu: "#22302a", notice: "#e8f59a",
+    id: "sage", name: "Sage", note: "Deep olive greens",
+    ribbon: "#2c322c", tree: "#272c27", bg: "#202420", preview: "#151815",
+    status: "#333a33", statusText: "#c3ccbf", accent: "#93ab8d", text: "#e2e6dd", muted: "#9aa596", line: "#3b433b",
+    btn: "#353d35", btnHover: "#3f483f", menu: "#2c322c", notice: "#d8c99b",
   },
   {
-    id: "sunset", name: "Sunset", ribbon: "#3b1f2d", tree: "#2c1a24", bg: "#1f1418", preview: "#120b0e",
-    status: "#c2563a", statusText: "#fff1ea", accent: "#ff7a45", text: "#f6e8e2", muted: "#bb998f", line: "#4b2d38",
-    btn: "#45262f", btnHover: "#55303b", menu: "#341f27", notice: "#ffe08a",
+    id: "clay", name: "Clay", note: "Terracotta and warm brown",
+    ribbon: "#352b26", tree: "#2f2622", bg: "#27201d", preview: "#191412",
+    status: "#3f322c", statusText: "#dccabd", accent: "#c48e70", text: "#eee3d9", muted: "#ad998b", line: "#463832",
+    btn: "#41342e", btnHover: "#4c3d36", menu: "#352b26", notice: "#c6d1a0",
   },
   {
-    id: "arctic", name: "Arctic", light: true, ribbon: "#d9eff6", tree: "#eef7fa", bg: "#f9fcfd", preview: "#1d2a30",
-    status: "#0e7c9c", statusText: "#e3f6fb", accent: "#0e8fb3", text: "#13303a", muted: "#5e7a84", line: "#c6dce3",
-    btn: "#ffffff", btnHover: "#e3f1f5", menu: "#ffffff", notice: "#ffffff",
+    id: "slate", name: "Slate", note: "Blue-grey stone",
+    ribbon: "#283039", tree: "#242b33", bg: "#1e232a", preview: "#14171c",
+    status: "#2f3843", statusText: "#bfc8d3", accent: "#8ea7c3", text: "#dfe4ea", muted: "#96a0ac", line: "#37404b",
+    btn: "#323b46", btnHover: "#3c4652", menu: "#283039", notice: "#c9d3a6",
   },
   {
-    id: "grape", name: "Grape", ribbon: "#2b1f40", tree: "#221933", bg: "#19131f", preview: "#0d0912",
-    status: "#4a2d6e", statusText: "#eadcff", accent: "#b17cff", text: "#ece4f7", muted: "#a493bd", line: "#3d2f55",
-    btn: "#33264a", btnHover: "#40305c", menu: "#2a1f3b", notice: "#ffb3e1",
+    id: "dusk", name: "Dusk", note: "Muted plum evening",
+    ribbon: "#2f2a35", tree: "#2a2530", bg: "#231f28", preview: "#17141b",
+    status: "#372f3f", statusText: "#d2c8db", accent: "#ab95ba", text: "#e8e2ec", muted: "#a499ac", line: "#3f3747",
+    btn: "#3a3341", btnHover: "#453d4d", menu: "#2f2a35", notice: "#e0c9a3",
   },
   {
-    id: "ocean", name: "Ocean", ribbon: "#0f3340", tree: "#123a40", bg: "#0c1f26", preview: "#051014",
-    status: "#13606f", statusText: "#d9f7f4", accent: "#2ec4b6", text: "#dcf3f2", muted: "#86aab0", line: "#1f4752",
-    btn: "#18414d", btnHover: "#1f505e", menu: "#123540", notice: "#ffd27a",
+    id: "coffee", name: "Coffee", note: "Dark roast with cream",
+    ribbon: "#2f2822", tree: "#2a241f", bg: "#221d19", preview: "#161310",
+    status: "#3a312a", statusText: "#dccfbf", accent: "#c4a47e", text: "#ede4d8", muted: "#ab9e8e", line: "#433a32",
+    btn: "#3b332c", btnHover: "#463d35", menu: "#2f2822", notice: "#b9d0a4",
   },
   {
-    id: "espresso", name: "Espresso", ribbon: "#3a2a1f", tree: "#2e231b", bg: "#1d1814", preview: "#0f0c0a",
-    status: "#6b4a2b", statusText: "#f5e6d3", accent: "#e0a04a", text: "#f1e7dc", muted: "#b39f8a", line: "#4a3a2d",
-    btn: "#3f3025", btnHover: "#4d3b2d", menu: "#33271f", notice: "#bfe6a0",
+    id: "oat", name: "Oat", light: true, note: "Soft beige and moss",
+    ribbon: "#e5dfd1", tree: "#ece7dc", bg: "#f4f1ea", preview: "#2b2925",
+    status: "#d6cfbd", statusText: "#4a4537", accent: "#7f8a5e", text: "#2c2a22", muted: "#777162", line: "#d8d1c2",
+    btn: "#f9f7f2", btnHover: "#ebe5d8", menu: "#f9f7f2", notice: "#5f6a3f",
   },
 ];
 
-export const THEMES = LIST.map((t) => ({ id: t.id, name: t.name, swatch: [t.ribbon, t.tree, t.bg, t.status, t.accent] }));
+// older theme names -> the closest new one
+const OLD: Record<string, string> = {
+  daylight: "linen", midnight: "slate", forest: "sage", sunset: "clay", arctic: "mist", grape: "dusk", ocean: "slate", espresso: "coffee",
+};
+export const themeId = (id: string) => (LIST.some((t) => t.id === id) ? id : OLD[id] ?? "graphite");
+
+export const THEMES = LIST.map((t) => ({ id: t.id, name: t.name, note: t.note }));
 
 const rgba = (hex: string, a: number) => {
   const n = parseInt(hex.slice(1), 16);
@@ -87,6 +103,7 @@ export function applyTheme(id: string) {
     "--preview": t.preview,
     "--status": t.status,
     "--status-text": t.statusText,
+    "--on-accent": t.light ? "#ffffff" : "#16181b",
     "--accent": t.accent,
     "--text": t.text,
     "--muted": t.muted,

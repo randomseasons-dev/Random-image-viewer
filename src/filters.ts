@@ -26,6 +26,22 @@ export const FILTERS: [string, string][] = [
   ["edges", "Edges"],
   ["sketch", "Pencil sketch"],
   ["pixelate", "Pixelate"],
+  ["tealorange", "Teal & orange"],
+  ["kodachrome", "Kodachrome"],
+  ["matte", "Matte"],
+  ["bleach", "Bleach bypass"],
+  ["chrome", "Chrome"],
+  ["highkey", "High key"],
+  ["lowkey", "Low key"],
+  ["infrared", "Infrared"],
+  ["thermal", "Thermal"],
+  ["night", "Night vision"],
+  ["splash", "Color splash"],
+  ["painting", "Painting"],
+  ["halftone", "Halftone"],
+  ["comic", "Comic"],
+  ["tiltshift", "Tilt-shift"],
+  ["motion", "Motion blur"],
 ];
 
 type Px = [number, number, number];
@@ -68,6 +84,42 @@ const POINT: Record<string, (r: number, g: number, b: number) => Px> = {
     return [30 + (255 - 30) * t, 26 + (126 - 26) * t, 79 + (95 - 79) * t];
   },
   invert: (r, g, b) => [255 - r, 255 - g, 255 - b],
+  tealorange: (r, g, b) => {
+    const t = lum(r, g, b) / 255 - 0.45;
+    return [curve(r + t * 70, 1.08), curve(g + t * 18, 1.08), curve(b - t * 70, 1.08)];
+  },
+  kodachrome: (r, g, b) => {
+    const [a, c, d] = sat(curve(r, 1.15), curve(g, 1.12), curve(b, 1.1), 1.3);
+    return [a * 1.05 + 4, c, d * 0.93];
+  },
+  matte: (r, g, b) => sat(28 + curve(r, 1.05) * 0.84, 26 + curve(g, 1.05) * 0.84, 30 + curve(b, 1.05) * 0.84, 0.85),
+  bleach: (r, g, b) => {
+    const [a, c, d] = sat(r, g, b, 0.45);
+    return [curve(a, 1.45), curve(c, 1.45), curve(d, 1.45)];
+  },
+  chrome: (r, g, b) => {
+    const [a, c, d] = sat(curve(r, 1.2), curve(g, 1.2), curve(b, 1.2), 1.2);
+    return [a * 0.97, c, d * 1.05 + 4];
+  },
+  highkey: (r, g, b) => sat(255 * Math.pow(r / 255, 0.6), 255 * Math.pow(g / 255, 0.6), 255 * Math.pow(b / 255, 0.6), 0.85),
+  lowkey: (r, g, b) => [curve(255 * Math.pow(r / 255, 1.6), 1.15), curve(255 * Math.pow(g / 255, 1.6), 1.15), curve(255 * Math.pow(b / 255, 1.6), 1.15)],
+  infrared: (r, g, b) => [curve(g * 1.05 + r * 0.25, 1.2), curve(r * 0.75 + g * 0.1, 1.1), curve(b * 0.9 + 10, 1.1)],
+  thermal: (r, g, b) => {
+    const t = lum(r, g, b) / 255;
+    const stops: Px[] = [[10, 10, 40], [40, 30, 150], [170, 40, 160], [230, 60, 40], [250, 190, 40], [255, 255, 230]];
+    const x = t * (stops.length - 1), i = Math.min(stops.length - 2, Math.floor(x)), f = x - i;
+    return [0, 1, 2].map((k) => stops[i][k] + (stops[i + 1][k] - stops[i][k]) * f) as Px;
+  },
+  night: (r, g, b) => {
+    const l = curve(lum(r, g, b) * 1.3 + 10, 1.3);
+    return [l * 0.25, l, l * 0.3];
+  },
+  splash: (r, g, b) => {
+    // keep the reds, everything else grey
+    const k = Math.max(0, Math.min(1, ((r - Math.max(g, b)) / (r + 1)) * 3 - 0.3));
+    const l = lum(r, g, b);
+    return [l + (r - l) * k, l + (g - l) * k, l + (b - l) * k];
+  },
   posterize: (r, g, b) => [r, g, b].map((v) => Math.round(v / 85) * 85) as Px,
   solarize: (r, g, b) => [r, g, b].map((v) => (v > 128 ? 255 - v : v)) as Px,
 };
@@ -191,6 +243,88 @@ export function runFilter(id: string, src: ImageData): ImageData {
     return out;
   }
   switch (id) {
+    case "painting": {
+      const soft = viaCanvas(src, (g, c) => {
+        const copy = copyCanvas(c);
+        g.filter = `blur(${Math.max(1, big / 500)}px) saturate(1.25)`;
+        g.drawImage(copy, 0, 0);
+      });
+      const o = soft.data;
+      for (let i = 0; i < o.length; i += 4) for (let k = 0; k < 3; k++) o[i + k] = Math.round(o[i + k] / 36) * 36;
+      return soft;
+    }
+    case "halftone": {
+      const cell = Math.max(4, Math.round(big / 140));
+      const cw = Math.ceil(w / cell), chh = Math.ceil(h / cell);
+      const small = viaCanvas(src, (g, c) => {
+        const t = document.createElement("canvas");
+        t.width = cw;
+        t.height = chh;
+        t.getContext("2d")!.drawImage(c, 0, 0, cw, chh);
+        g.clearRect(0, 0, c.width, c.height);
+        g.drawImage(t, 0, 0);
+      });
+      const sd = small.data;
+      const out = new ImageData(w, h);
+      const o = out.data;
+      for (let y = 0; y < h; y++)
+        for (let x = 0; x < w; x++) {
+          const cx = Math.floor(x / cell), cy = Math.floor(y / cell);
+          const j = (cy * w + cx) * 4;
+          const l = lum(sd[j], sd[j + 1], sd[j + 2]) / 255;
+          const rad = (1 - l) * cell * 0.72;
+          const dx = x - (cx + 0.5) * cell, dy = y - (cy + 0.5) * cell;
+          const v = dx * dx + dy * dy < rad * rad ? 25 : 245;
+          const i = (y * w + x) * 4;
+          o[i] = o[i + 1] = o[i + 2] = v;
+          o[i + 3] = s[i + 3];
+        }
+      return out;
+    }
+    case "comic": {
+      const ed = sobel(src, false).data;
+      const out = new ImageData(w, h);
+      const o = out.data;
+      for (let i = 0; i < s.length; i += 4) {
+        const [r, g, b] = sat(s[i], s[i + 1], s[i + 2], 1.5);
+        const line = ed[i] > 70;
+        o[i] = line ? 15 : Math.round(clamp(r) / 64) * 64 + 20;
+        o[i + 1] = line ? 15 : Math.round(clamp(g) / 64) * 64 + 20;
+        o[i + 2] = line ? 15 : Math.round(clamp(b) / 64) * 64 + 20;
+        o[i + 3] = s[i + 3];
+      }
+      return out;
+    }
+    case "tiltshift": {
+      const bl = viaCanvas(src, (g, c) => {
+        const copy = copyCanvas(c);
+        g.filter = `blur(${Math.max(2, big / 140)}px)`;
+        g.drawImage(copy, 0, 0);
+      }).data;
+      const out = new ImageData(w, h);
+      const o = out.data;
+      for (let y = 0; y < h; y++) {
+        const t = Math.max(0, Math.min(1, (Math.abs(y - h / 2) / (h / 2) - 0.2) / 0.5));
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          const [r, g, b] = sat(s[i], s[i + 1], s[i + 2], 1.25);
+          o[i] = r + (bl[i] - r) * t;
+          o[i + 1] = g + (bl[i + 1] - g) * t;
+          o[i + 2] = b + (bl[i + 2] - b) * t;
+          o[i + 3] = s[i + 3];
+        }
+      }
+      return out;
+    }
+    case "motion":
+      return viaCanvas(src, (g, c) => {
+        const copy = copyCanvas(c);
+        const n = 14, len = Math.max(4, big / 45);
+        for (let k = 0; k < n; k++) {
+          g.globalAlpha = 1 / (k + 1);
+          g.drawImage(copy, (k / (n - 1) - 0.5) * len, 0);
+        }
+      });
     case "sharpen":
       return convolve(src, [0, -1, 0, -1, 5, -1, 0, -1, 0]);
     case "emboss":

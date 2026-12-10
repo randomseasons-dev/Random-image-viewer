@@ -100,6 +100,9 @@ pub fn respond(path_enc: &str, query: &str) -> Response<Vec<u8>> {
 
 fn make(path: &str, w: u32) -> Result<(Vec<u8>, &'static str), String> {
     if w == 0 {
+        if crate::raw::is_raw(path) {
+            return Ok((encode_jpeg_q(&crate::raw::load(path, true)?, 92)?, "image/jpeg"));
+        }
         return Ok((encode_png(&load(path)?)?, "image/png"));
     }
     let md = fs::metadata(path).map_err(|e| e.to_string())?;
@@ -131,6 +134,9 @@ fn make(path: &str, w: u32) -> Result<(Vec<u8>, &'static str), String> {
 }
 
 fn load(path: &str) -> Result<DynamicImage, String> {
+    if crate::raw::is_raw(path) {
+        return crate::raw::load(path, false);
+    }
     let es = |e: image::ImageError| e.to_string();
     let mut reader = ImageReader::open(path)
         .map_err(|e| e.to_string())?
@@ -145,9 +151,13 @@ fn load(path: &str) -> Result<DynamicImage, String> {
 }
 
 fn encode_jpeg(img: &DynamicImage) -> Result<Vec<u8>, String> {
+    encode_jpeg_q(img, 85)
+}
+
+fn encode_jpeg_q(img: &DynamicImage, q: u8) -> Result<Vec<u8>, String> {
     let rgb = img.to_rgb8();
     let mut buf = Vec::new();
-    JpegEncoder::new_with_quality(&mut buf, 85).encode_image(&rgb).map_err(|e| e.to_string())?;
+    JpegEncoder::new_with_quality(&mut buf, q).encode_image(&rgb).map_err(|e| e.to_string())?;
     Ok(buf)
 }
 

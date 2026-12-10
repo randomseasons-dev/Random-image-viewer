@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Item, fullSrc, load, save } from "./lib";
+import { Item, fullSrc, isRaw, load, save } from "./lib";
 import { IClose } from "./icons";
 import { FILTERS, mix, runFilter } from "./filters";
+import { Adv, Hist, advActive, applyAdv, freshAdv, histogram, prepAdv } from "./tone";
+import AdjustPanel, { PANELS, PanelKind } from "./AdjustPanels";
 
-type Tool = "rect" | "lasso" | "poly" | "crop" | "shape" | "brush" | "mosaic" | "text" | "adjust" | "filter" | "hand";
+type Tool = "rect" | "lasso" | "poly" | "crop" | "shape" | "brush" | "clone" | "mosaic" | "text" | "adjust" | "filter" | "hand";
 type SelMode = "rect" | "lasso" | "poly";
 type ShapeKind = "rect" | "oval" | "line" | "arrow";
 type Shape = { kind: ShapeKind; a: Pt; b: Pt; stroke: string | null; width: number; fill: string | null; alpha: number };
@@ -21,18 +23,20 @@ const ILasso = () => (
   <Svg><ellipse cx="12.5" cy="9.5" rx="8" ry="5.5" strokeDasharray="2.6 2.4" /><path d="M7.5 13.5c-1.6 1.4-1.4 3.4.3 4 1.4.5 2.2 1.6 1.6 3" /></Svg>
 );
 const IPoly = () => <Svg><path d="M4 18 6.5 6l8-2.5L20 11l-5.5 8.5z" strokeDasharray="2.6 2.4" /><circle cx="4" cy="18" r="1.3" fill="currentColor" /></Svg>;
-const IShape = () => <Svg><rect x="3" y="3" width="11" height="11" rx="1" /><circle cx="15.5" cy="15.5" r="5.5" fill="currentColor" fillOpacity="0.35" /></Svg>;
+const IClone = () => (
+  <Svg><path d="M9 3h6v4.5c0 1 .8 1.5 1.8 1.5H19v4H5V9h2.2C8.2 9 9 8.5 9 7.5z" /><path d="M5 16h14v2.5H5z" /><path d="M7 21h10" /></Svg>
+);
 const IFilter = () => <Svg><circle cx="9" cy="9" r="5.5" /><circle cx="15" cy="9" r="5.5" /><circle cx="12" cy="14.5" r="5.5" /></Svg>;
 
 const SEL_MODES: [SelMode, () => React.ReactElement, string, string][] = [
-  ["rect", ISelRect, "Rectangle select", "S"],
+  ["rect", ISelRect, "Rectangle select", "M"],
   ["lasso", ILasso, "Free select (lasso)", "L"],
   ["poly", IPoly, "Line select (polygon) — click points, double-click / Enter to close", "P"],
 ];
 const TOOLS: [Tool, React.ReactNode, string, string][] = [
   ["crop", "⛶", "Crop", "C"],
-  ["shape", <IShape />, "Shapes: rectangle, oval, line, arrow", "U"],
   ["brush", "🖌", "Brush", "B"],
+  ["clone", <IClone />, "Clone stamp — Alt+click to pick where to copy from, then paint", "S"],
   ["mosaic", "▦", "Mosaic brush", "X"],
   ["text", "T", "Text", "T"],
   ["adjust", "◐", "Color adjust", "A"],
@@ -204,9 +208,9 @@ function pixelated(src: HTMLCanvasElement, block: number) {
   return out;
 }
 
-type Props = { item: Item; onClose: () => void; onSaved: (path: string) => void };
+type Props = { item: Item; initial?: HTMLCanvasElement | null; onClose: () => void; onSaved: (path: string) => void };
 
-export default function Editor({ item, onClose, onSaved }: Props) {
+export default function Editor({ item, initial, onClose, onSaved }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<HTMLCanvasElement>(null);
   const doc = useRef<HTMLCanvasElement | null>(null);
@@ -214,7 +218,26 @@ export default function Editor({ item, onClose, onSaved }: Props) {
   const [err, setErr] = useState("");
   const [tool, setToolState] = useState<Tool>("rect");
   const [selMode, setSelMode] = useState<SelMode>(() => load("ed.selMode", "rect"));
-  const [selFly, setSelFly] = useState(false);
+  const [fly, setFlyState] = useState<"sel" | "shape" | null>(null);
+  const flyT = useRef(0);
+  const setFly = (f: "sel" | "shape" | null) => {
+    clearTimeout(flyT.current);
+    setFlyState(f);
+  };
+  const flyLater = () => {
+    clearTimeout(flyT.current);
+    flyT.current = window.setTimeout(() => setFlyState(null), 220);
+  };
+  const [cbrush, setCbrush] = useState(() => load("ed.cbrush", 60));
+  const [chard, setChard] = useState(() => load("ed.chard", 50));
+  const [aligned, setAligned] = useState(() => load("ed.aligned", true));
+  const [cloneSet, setCloneSet] = useState(false);
+  const [optsHidden, setOptsHidden] = useState(() => load("ed.optsHidden", false));
+  const [samples, setSamples] = useState<Record<string, string>>({});
+  const [adv, setAdv] = useState<Adv>(freshAdv);
+  const [panel, setPanel] = useState<PanelKind | null>(null);
+  const [hist, setHist] = useState<Hist | null>(null);
+  const [picking, setPicking] = useState(false);
   const [shapeKind, setShapeKind] = useState<ShapeKind>(() => load("ed.shape", "rect"));
   const [shBorder, setShBorder] = useState(() => load("ed.shBorder", true));
   const [shWidth, setShWidth] = useState(() => load("ed.shWidth", 8));
@@ -246,8 +269,12 @@ export default function Editor({ item, onClose, onSaved }: Props) {
   const vt = useRef({ scale: 1, ox: 0, oy: 0 });
   const undo = useRef<HTMLCanvasElement[]>([]);
   const redo = useRef<HTMLCanvasElement[]>([]);
-  const st = useRef({ sel, crop, tool, adj, color, brush, opacity, block, mbrush, filterId, strength });
-  st.current = { sel, crop, tool, adj, color, brush, opacity, block, mbrush, filterId, strength };
+  const st = useRef({ sel, crop, tool, adj, adv, color, brush, cbrush, chard, aligned, opacity, block, mbrush, filterId, strength });
+  st.current = { sel, crop, tool, adj, adv, color, brush, cbrush, chard, aligned, opacity, block, mbrush, filterId, strength };
+  const cloneSrc = useRef<Pt | null>(null);
+  const cloneOff = useRef<Pt | null>(null);
+  const cloneSnap = useRef<HTMLCanvasElement | null>(null);
+  const dabC = useRef<HTMLCanvasElement | null>(null);
   const draft = useRef<{ kind: "rect" | "lasso" | "poly" | "crop"; pts: Pt[]; hover?: Pt } | null>(null);
   const shapeDraft = useRef<Shape | null>(null);
   const filtCache = useRef<{ id: string; src: ImageData; data: ImageData } | null>(null);
@@ -275,13 +302,133 @@ export default function Editor({ item, onClose, onSaved }: Props) {
   useEffect(() => save("ed.shFill", shFill), [shFill]);
   useEffect(() => save("ed.fillColor", fillColor), [fillColor]);
   useEffect(() => save("ed.strength", strength), [strength]);
+  useEffect(() => save("ed.cbrush", cbrush), [cbrush]);
+  useEffect(() => save("ed.chard", chard), [chard]);
+  useEffect(() => save("ed.aligned", aligned), [aligned]);
+  useEffect(() => save("ed.optsHidden", optsHidden), [optsHidden]);
 
   // ---------- drawing ----------
+  // The picture is drawn into a screen-sized cache only after an edit, zoom or pan. Mouse moves, brush
+  // strokes and the moving selection outline just copy that cache and draw the small things on top.
   const raf = useRef(0);
+  const cache = useRef<HTMLCanvasElement | null>(null);
+  const cacheOk = useRef(false);
+  const sStroke = useRef<HTMLCanvasElement | null>(null); // brush / clone stroke at screen size
+  const small = useRef<{ ver: number; k: number; c: HTMLCanvasElement } | null>(null);
+  const docVer = useRef(0);
+  const comparing = useRef(false);
+  const checker = useRef<CanvasPattern | null>(null);
+
+  // zoomed out: draw from a smaller copy of the picture (drawing a huge picture every time is slow)
+  const pickSrc = (d: HTMLCanvasElement, want: number) => {
+    if (want >= 0.5) return d;
+    let sm = small.current;
+    if (!sm || sm.ver !== docVer.current || sm.k < want) {
+      const k = Math.min(0.5, want * 2);
+      const c = newCanvas(d.width * k, d.height * k);
+      const g = ctx2d(c);
+      g.imageSmoothingQuality = "high";
+      g.drawImage(d, 0, 0, c.width, c.height);
+      sm = { ver: docVer.current, k, c };
+      small.current = sm;
+    }
+    return sm.c;
+  };
+  const checkerFor = (g: CanvasRenderingContext2D) => {
+    if (!checker.current) {
+      const t = newCanvas(20, 20);
+      const tg = ctx2d(t);
+      tg.fillStyle = "#3a3a3a";
+      tg.fillRect(0, 0, 20, 20);
+      tg.fillStyle = "#4a4a4a";
+      tg.fillRect(0, 0, 10, 10);
+      tg.fillRect(10, 10, 10, 10);
+      checker.current = g.createPattern(t, "repeat");
+    }
+    return checker.current!;
+  };
+  const strokeTransform = (g: CanvasRenderingContext2D) => {
+    const dpr = window.devicePixelRatio || 1;
+    const { scale, ox, oy } = vt.current;
+    g.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * ox, dpr * oy);
+  };
+
+  const buildCache = (c: HTMLCanvasElement) => {
+    if (!cache.current) cache.current = document.createElement("canvas");
+    const k = cache.current;
+    if (k.width !== c.width || k.height !== c.height) {
+      k.width = c.width;
+      k.height = c.height;
+    }
+    cacheOk.current = true;
+    const g = k.getContext("2d")!;
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.fillStyle = "#141518";
+    g.fillRect(0, 0, k.width, k.height);
+    const d = doc.current;
+    if (!d) return;
+    const dpr = window.devicePixelRatio || 1;
+    const { scale, ox, oy } = vt.current;
+    const { sel, tool, adj, adv, filterId } = st.current;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.save();
+    g.translate(ox, oy);
+    g.fillStyle = checkerFor(g);
+    g.fillRect(0, 0, d.width * scale, d.height * scale);
+    g.scale(scale, scale);
+    g.imageSmoothingEnabled = scale < 2;
+    g.imageSmoothingQuality = "high";
+    g.drawImage(pickSrc(d, scale * dpr), 0, 0, d.width, d.height);
+    const pv = (tool === "adjust" && (adjActive(adj) || advActive(adv))) || (tool === "filter" && !!filterId);
+    if (pv && preview.current && !comparing.current) {
+      g.save();
+      if (sel) g.clip(polyPath(sel));
+      g.drawImage(preview.current.out, 0, 0, d.width, d.height);
+      g.restore();
+    }
+    g.restore();
+    // a stroke in progress while zooming: redo its screen copy
+    if (stroke.current && sStroke.current) {
+      const sg = sStroke.current.getContext("2d")!;
+      if (sStroke.current.width !== c.width || sStroke.current.height !== c.height) {
+        sStroke.current.width = c.width;
+        sStroke.current.height = c.height;
+      }
+      sg.setTransform(1, 0, 0, 1, 0, 0);
+      sg.clearRect(0, 0, c.width, c.height);
+      strokeTransform(sg);
+      sg.drawImage(stroke.current, 0, 0);
+    }
+  };
+
+  // after painting straight into the picture (mosaic brush): refresh just that part of the cache
+  const updateCacheRect = (r: Rect) => {
+    const k = cache.current;
+    const d = doc.current;
+    if (!k || !d || !cacheOk.current) return;
+    const x = Math.max(0, Math.floor(r.x)), y = Math.max(0, Math.floor(r.y));
+    const w = Math.min(d.width, Math.ceil(r.x + r.w)) - x, h = Math.min(d.height, Math.ceil(r.y + r.h)) - y;
+    if (w < 1 || h < 1) return;
+    const g = k.getContext("2d")!;
+    const dpr = window.devicePixelRatio || 1;
+    const { scale, ox, oy } = vt.current;
+    g.save();
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.beginPath();
+    g.rect(ox + x * scale, oy + y * scale, w * scale, h * scale);
+    g.clip();
+    g.translate(ox, oy);
+    g.fillStyle = checkerFor(g);
+    g.fillRect(x * scale, y * scale, w * scale, h * scale);
+    g.scale(scale, scale);
+    g.imageSmoothingEnabled = scale < 2;
+    g.drawImage(d, x, y, w, h, x, y, w, h);
+    g.restore();
+  };
+
   const draw = useCallback(() => {
     raf.current = 0;
     const c = viewRef.current;
-    const d = doc.current;
     if (!c) return;
     const dpr = window.devicePixelRatio || 1;
     const cw = c.clientWidth;
@@ -289,48 +436,37 @@ export default function Editor({ item, onClose, onSaved }: Props) {
     if (c.width !== Math.round(cw * dpr) || c.height !== Math.round(ch * dpr)) {
       c.width = Math.round(cw * dpr);
       c.height = Math.round(ch * dpr);
+      cacheOk.current = false;
     }
+    if (!cacheOk.current) buildCache(c);
     const g = c.getContext("2d")!;
-    g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.fillStyle = "#141518";
-    g.fillRect(0, 0, cw, ch);
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.drawImage(cache.current!, 0, 0);
+    const d = doc.current;
     if (!d) return;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
     const { scale, ox, oy } = vt.current;
-    const { sel, crop, tool, adj, opacity } = st.current;
+    const { sel, crop, tool, opacity } = st.current;
 
-    // checkerboard under transparent pixels
-    g.save();
-    g.beginPath();
-    g.rect(ox, oy, d.width * scale, d.height * scale);
-    g.clip();
-    g.fillStyle = "#3a3a3a";
-    g.fillRect(ox, oy, d.width * scale, d.height * scale);
-    g.fillStyle = "#4a4a4a";
-    for (let y = 0; y < d.height * scale; y += 10)
-      for (let x = (y / 10) % 2 ? 10 : 0; x < d.width * scale; x += 20) g.fillRect(ox + x, oy + y, 10, 10);
-    g.restore();
-
-    g.save();
-    g.translate(ox, oy);
-    g.scale(scale, scale);
-    g.imageSmoothingEnabled = scale < 2;
-    g.imageSmoothingQuality = "high";
-    g.drawImage(d, 0, 0);
-    if (((tool === "adjust" && adjActive(adj)) || (tool === "filter" && st.current.filterId)) && preview.current) {
+    if (stroke.current && sStroke.current) {
       g.save();
-      if (sel) g.clip(polyPath(sel));
-      g.drawImage(preview.current.out, 0, 0, d.width, d.height);
-      g.restore();
-    }
-    if (shapeDraft.current) drawShape(g, shapeDraft.current);
-    if (stroke.current) {
-      g.save();
-      if (sel) g.clip(polyPath(sel));
+      if (sel) {
+        g.translate(ox, oy);
+        g.scale(scale, scale);
+        g.clip(polyPath(sel));
+      }
+      g.setTransform(1, 0, 0, 1, 0, 0);
       g.globalAlpha = opacity / 100;
-      g.drawImage(stroke.current, 0, 0);
+      g.drawImage(sStroke.current, 0, 0);
       g.restore();
     }
-    g.restore();
+    if (shapeDraft.current) {
+      g.save();
+      g.translate(ox, oy);
+      g.scale(scale, scale);
+      drawShape(g, shapeDraft.current);
+      g.restore();
+    }
 
     const S = (p: Pt) => ({ x: ox + p.x * scale, y: oy + p.y * scale });
     const ants = (pts: Pt[], close: boolean, extra?: Pt) => {
@@ -394,36 +530,61 @@ export default function Editor({ item, onClose, onSaved }: Props) {
       g.strokeRect(f.x - 4, f.y - 4, 8, 8);
     }
 
-    // brush cursor
-    const m = mouse.current;
-    if (m && (tool === "brush" || tool === "mosaic")) {
-      const s = S(m);
-      const r = ((tool === "brush" ? st.current.brush : st.current.mbrush) / 2) * scale;
+    const ring = (p: Pt, r: number, dashed = false) => {
+      const q = S(p);
       g.beginPath();
-      g.arc(s.x, s.y, Math.max(1, r), 0, Math.PI * 2);
+      g.arc(q.x, q.y, Math.max(1, r), 0, Math.PI * 2);
+      g.setLineDash(dashed ? [4, 3] : []);
       g.strokeStyle = "#000";
       g.lineWidth = 3;
       g.stroke();
       g.strokeStyle = "#fff";
       g.lineWidth = 1;
       g.stroke();
+      g.setLineDash([]);
+    };
+    // brush cursor
+    const m = mouse.current;
+    if (m && (tool === "brush" || tool === "mosaic" || tool === "clone")) {
+      const size = tool === "brush" ? st.current.brush : tool === "clone" ? st.current.cbrush : st.current.mbrush;
+      ring(m, (size / 2) * scale);
     }
-  }, []);
-  const redraw = useCallback(() => {
+    // clone source: where the paint is copied from
+    if (tool === "clone" && cloneSrc.current) {
+      const off = cloneOff.current;
+      const at = off && m && (drag.current?.mode === "clone" || st.current.aligned) ? { x: m.x + off.x, y: m.y + off.y } : cloneSrc.current;
+      ring(at, (st.current.cbrush / 2) * scale, true);
+      const q = S(at);
+      g.strokeStyle = "#fff";
+      g.lineWidth = 1;
+      g.beginPath();
+      g.moveTo(q.x - 6, q.y);
+      g.lineTo(q.x + 6, q.y);
+      g.moveTo(q.x, q.y - 6);
+      g.lineTo(q.x, q.y + 6);
+      g.stroke();
+    }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const redrawOverlay = useCallback(() => {
     if (!raf.current) raf.current = requestAnimationFrame(draw);
   }, [draw]);
+  const redraw = useCallback(() => {
+    cacheOk.current = false;
+    redrawOverlay();
+  }, [redrawOverlay]);
 
-  useEffect(() => redraw(), [sel, crop, tool, adj, opacity, brush, mbrush, filterId, strength, redraw]);
+  useEffect(() => redraw(), [sel, tool, adj, adv, filterId, strength, redraw]);
+  useEffect(() => redrawOverlay(), [crop, opacity, brush, mbrush, cbrush, redrawOverlay]);
 
   // marching ants
   useEffect(() => {
     if (!sel && tool !== "poly") return;
     const t = setInterval(() => {
       antsOff.current = (antsOff.current + 1) % 10;
-      redraw();
+      redrawOverlay();
     }, 90);
     return () => clearInterval(t);
-  }, [sel, tool, redraw]);
+  }, [sel, tool, redrawOverlay]);
 
   const fit = useCallback(() => {
     const c = viewRef.current;
@@ -455,6 +616,14 @@ export default function Editor({ item, onClose, onSaved }: Props) {
 
   // ---------- load ----------
   useEffect(() => {
+    if (initial) {
+      doc.current = initial;
+      setSize({ w: initial.width, h: initial.height });
+      setBlock((b) => (b ? b : Math.max(8, Math.round(Math.min(initial.width, initial.height) / 60))));
+      setDirty(true);
+      fit();
+      return;
+    }
     const img = new Image();
     img.crossOrigin = "anonymous";
     const src = fullSrc(item);
@@ -471,7 +640,7 @@ export default function Editor({ item, onClose, onSaved }: Props) {
         fit();
       })
       .catch(() => setErr("Can't open this picture for editing."));
-  }, [item, fit]);
+  }, [item, initial, fit]);
 
   // ---------- history ----------
   const maxUndo = () => {
@@ -482,6 +651,7 @@ export default function Editor({ item, onClose, onSaved }: Props) {
     if (!doc.current) return;
     undo.current.push(cloneCanvas(doc.current));
     if (undo.current.length > maxUndo()) undo.current.shift();
+    docVer.current++;
     redo.current = [];
     setUndoN(undo.current.length);
     setRedoN(0);
@@ -491,6 +661,7 @@ export default function Editor({ item, onClose, onSaved }: Props) {
   const replaceDoc = (c: HTMLCanvasElement) => {
     const dimsChanged = !doc.current || c.width !== doc.current.width || c.height !== doc.current.height;
     doc.current = c;
+    docVer.current++;
     preview.current = null;
     setSize({ w: c.width, h: c.height });
     if (dimsChanged) {
@@ -597,25 +768,35 @@ export default function Editor({ item, onClose, onSaved }: Props) {
     g.drawImage(d, 0, 0, c.width, c.height);
     preview.current = { src: g.getImageData(0, 0, c.width, c.height), out: c };
   };
+  const histOf = useRef<ImageData | null>(null);
   useEffect(() => {
     if (tool !== "adjust" || !doc.current) return;
     if (!preview.current) buildPreview();
     const p = preview.current!;
+    if (histOf.current !== p.src) {
+      histOf.current = p.src;
+      setHist(histogram(p.src.data));
+    }
     const out = new ImageData(p.src.width, p.src.height);
     adjustPixels(p.src.data, out.data, adj);
+    const pr = prepAdv(adv);
+    if (pr) applyAdv(out.data, pr);
     p.out.getContext("2d")!.putImageData(out, 0, 0);
     redraw();
-  }, [adj, tool, size, redraw]);
+  }, [adj, adv, tool, size, redraw]);
 
   const commitAdjust = () => {
     const d = doc.current;
     const a = st.current.adj;
-    if (!d || !adjActive(a)) return;
+    const av = st.current.adv;
+    if (!d || !(adjActive(a) || advActive(av))) return;
     pushUndo();
     const g = d.getContext("2d", { willReadFrequently: true })!;
     const data = g.getImageData(0, 0, d.width, d.height);
     const out = new ImageData(d.width, d.height);
     adjustPixels(data.data, out.data, a);
+    const pr = prepAdv(av);
+    if (pr) applyAdv(out.data, pr);
     const s = st.current.sel;
     if (s) {
       const t = newCanvas(d.width, d.height);
@@ -627,7 +808,34 @@ export default function Editor({ item, onClose, onSaved }: Props) {
     } else g.putImageData(out, 0, 0);
     preview.current = null;
     setAdj(ADJ_ZERO);
+    setAdv(freshAdv());
     redraw();
+  };
+  const resetAdjust = () => {
+    setAdj(ADJ_ZERO);
+    setAdv(freshAdv());
+  };
+
+  // white balance from a spot that should be grey: sets Warmth and Tint
+  const pickGrey = (p: Pt) => {
+    const d = doc.current;
+    if (!d) return;
+    const x = Math.max(0, Math.min(d.width - 5, Math.round(p.x) - 2)), y = Math.max(0, Math.min(d.height - 5, Math.round(p.y) - 2));
+    const px = d.getContext("2d", { willReadFrequently: true })!.getImageData(x, y, 5, 5).data;
+    let r = 0, g = 0, b = 0;
+    for (let i = 0; i < px.length; i += 4) {
+      r += px[i];
+      g += px[i + 1];
+      b += px[i + 2];
+    }
+    const n = (px.length / 4) * 255;
+    r /= n;
+    g /= n;
+    b /= n;
+    const cl = (v: number) => Math.max(-100, Math.min(100, Math.round(v)));
+    setAdj((a) => ({ ...a, warmth: cl((((b - r) / 2) / 0.12) * 100), tint: cl(((g - (r + b) / 2) / 0.12) * 100) }));
+    setPicking(false);
+    setMsg("White balance set from that spot (Warmth / Tint)");
   };
 
   // filters: preview on the screen-sized copy, apply at full size (only the selection, if any)
@@ -644,6 +852,28 @@ export default function Editor({ item, onClose, onSaved }: Props) {
     p.out.getContext("2d")!.putImageData(mix(p.src, fc.data, strength / 100), 0, 0);
     redraw();
   }, [filterId, strength, tool, size, redraw]);
+
+  // each filter button shows that filter on a tiny copy of the picture (made once per visit / edit)
+  useEffect(() => {
+    if (tool !== "filter" || !doc.current) return;
+    const d = doc.current;
+    const tw = 120, th = 72;
+    const c = newCanvas(tw, th);
+    const g = c.getContext("2d", { willReadFrequently: true })!;
+    const k = Math.max(tw / d.width, th / d.height);
+    const sw = tw / k, sh = th / k;
+    g.imageSmoothingQuality = "high";
+    g.drawImage(pickSrc(d, k), (d.width - sw) / 2, (d.height - sh) / 2, sw, sh, 0, 0, tw, th);
+    const src = g.getImageData(0, 0, tw, th);
+    const o = newCanvas(tw, th);
+    const og = ctx2d(o);
+    const out: Record<string, string> = {};
+    for (const [id] of FILTERS) {
+      og.putImageData(runFilter(id, src), 0, 0);
+      out[id] = o.toDataURL("image/jpeg", 0.8);
+    }
+    setSamples(out);
+  }, [tool, undoN, size]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const commitFilter = () => {
     const d = doc.current;
@@ -732,7 +962,9 @@ export default function Editor({ item, onClose, onSaved }: Props) {
 
   const setTool = (t: Tool) => {
     if (t === "rect" || t === "lasso" || t === "poly") setSelMode(t);
-    setSelFly(false);
+    setFly(null);
+    setPicking(false);
+    if (t !== "adjust") setPanel(null);
     if (t === tool) return;
     if (tool === "adjust") commitAdjust();
     if (tool === "filter") commitFilter();
@@ -768,6 +1000,59 @@ export default function Editor({ item, onClose, onSaved }: Props) {
     g.moveTo(a.x, a.y);
     g.lineTo(b.x, b.y);
     g.stroke();
+    const ss = sStroke.current;
+    if (ss) {
+      const h = ss.getContext("2d")!;
+      strokeTransform(h);
+      h.strokeStyle = color;
+      h.lineWidth = brush;
+      h.lineCap = "round";
+      h.lineJoin = "round";
+      h.beginPath();
+      h.moveTo(a.x, a.y);
+      h.lineTo(b.x, b.y);
+      h.stroke();
+    }
+  };
+
+  // clone stamp: one soft round dab copied from the source offset
+  const cloneDab = (p: Pt) => {
+    const s = stroke.current, snap = cloneSnap.current, off = cloneOff.current;
+    if (!s || !snap || !off) return;
+    const r = cbrush / 2;
+    const size = Math.ceil(r * 2) + 2;
+    let t = dabC.current;
+    if (!t || t.width !== size) {
+      t = newCanvas(size, size);
+      dabC.current = t;
+    }
+    const tg = ctx2d(t);
+    const x0 = p.x - size / 2, y0 = p.y - size / 2;
+    tg.globalCompositeOperation = "copy";
+    tg.drawImage(snap, x0 + off.x, y0 + off.y, size, size, 0, 0, size, size);
+    tg.globalCompositeOperation = "destination-in";
+    const gr = tg.createRadialGradient(size / 2, size / 2, r * Math.min(0.98, chard / 100), size / 2, size / 2, r);
+    gr.addColorStop(0, "rgba(0,0,0,1)");
+    gr.addColorStop(1, "rgba(0,0,0,0)");
+    tg.fillStyle = gr;
+    tg.fillRect(0, 0, size, size);
+    tg.globalCompositeOperation = "source-over";
+    ctx2d(s).drawImage(t, x0, y0);
+    const ss = sStroke.current;
+    if (ss) {
+      const h = ss.getContext("2d")!;
+      strokeTransform(h);
+      h.drawImage(t, x0, y0);
+    }
+  };
+  const cloneLine = (a: Pt, b: Pt) => {
+    const step = Math.max(1, cbrush / 8);
+    const n = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / step));
+    for (let k = 1; k <= n; k++) cloneDab({ x: a.x + ((b.x - a.x) * k) / n, y: a.y + ((b.y - a.y) * k) / n });
+  };
+  const screenStroke = () => {
+    const v = viewRef.current!;
+    sStroke.current = newCanvas(v.width, v.height);
   };
 
   const mosaicAt = (a: Pt, b: Pt) => {
@@ -802,18 +1087,24 @@ export default function Editor({ item, onClose, onSaved }: Props) {
         }
     }
     g.restore();
+    const pad = r + block * 2;
+    updateCacheRect({ x: Math.min(a.x, b.x) - pad, y: Math.min(a.y, b.y) - pad, w: Math.abs(b.x - a.x) + pad * 2, h: Math.abs(b.y - a.y) + pad * 2 });
   };
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const d = doc.current;
     if (!d) return;
     setCtxMenu(null);
-    setSelFly(false);
+    setFly(null);
     if (text) {
       commitText();
       return;
     }
     const p = toImg(e);
+    if (picking && e.button === 0) {
+      pickGrey(p);
+      return;
+    }
     const panning = e.button === 1 || space.current || tool === "hand";
     if (e.button !== 0 && !panning) return;
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -854,8 +1145,30 @@ export default function Editor({ item, onClose, onSaved }: Props) {
       case "brush":
         pushUndo();
         stroke.current = newCanvas(d.width, d.height);
+        screenStroke();
         brushLine(p, p);
         drag.current = { mode: "brush", ...base };
+        break;
+      case "clone":
+        if (e.altKey) {
+          e.preventDefault();
+          cloneSrc.current = clampPt(p);
+          cloneOff.current = null;
+          setCloneSet(true);
+          setMsg("Copy-from point set — now paint where it should go");
+          break;
+        }
+        if (!cloneSrc.current) {
+          setMsg("Alt+click on the picture first, to pick where to copy from");
+          break;
+        }
+        if (!aligned || !cloneOff.current) cloneOff.current = { x: cloneSrc.current.x - p.x, y: cloneSrc.current.y - p.y };
+        pushUndo();
+        cloneSnap.current = undo.current[undo.current.length - 1];
+        stroke.current = newCanvas(d.width, d.height);
+        screenStroke();
+        cloneDab(p);
+        drag.current = { mode: "clone", ...base };
         break;
       case "mosaic":
         pushUndo();
@@ -879,7 +1192,7 @@ export default function Editor({ item, onClose, onSaved }: Props) {
       case "adjust":
         break;
     }
-    redraw();
+    redrawOverlay();
   };
 
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -921,6 +1234,8 @@ export default function Editor({ item, onClose, onSaved }: Props) {
         sd.b = q;
       } else if (dg.mode === "brush") {
         brushLine(dg.last, p);
+      } else if (dg.mode === "clone") {
+        cloneLine(dg.last, p);
       } else if (dg.mode === "mosaic") {
         mosaicAt(dg.last, p);
       }
@@ -928,7 +1243,8 @@ export default function Editor({ item, onClose, onSaved }: Props) {
     } else if (dr?.kind === "poly") {
       dr.hover = p;
     }
-    redraw();
+    if (dg?.mode === "pan") redraw();
+    else redrawOverlay();
   };
 
   const onPointerUp = () => {
@@ -947,7 +1263,7 @@ export default function Editor({ item, onClose, onSaved }: Props) {
       const r = normRect(dr.pts[0], dr.pts[1]);
       setCrop(r.w > 2 && r.h > 2 ? r : null);
       draft.current = null;
-    } else if (dg.mode === "brush" && stroke.current && doc.current) {
+    } else if ((dg.mode === "brush" || dg.mode === "clone") && stroke.current && doc.current) {
       const g = ctx2d(doc.current);
       const s = st.current.sel;
       g.save();
@@ -956,6 +1272,8 @@ export default function Editor({ item, onClose, onSaved }: Props) {
       g.drawImage(stroke.current, 0, 0);
       g.restore();
       stroke.current = null;
+      sStroke.current = null;
+      cloneSnap.current = null;
     } else if (dg.mode === "mosaic") {
       mosaicSrc.current = null;
     } else if (dg.mode === "shape" && shapeDraft.current && doc.current) {
@@ -966,6 +1284,7 @@ export default function Editor({ item, onClose, onSaved }: Props) {
         drawShape(ctx2d(doc.current), sd);
       }
     }
+    docVer.current++;
     redraw();
   };
 
@@ -1000,11 +1319,12 @@ export default function Editor({ item, onClose, onSaved }: Props) {
     commitFilter();
     if (text) commitText();
     setConfirm(null);
-    const keep = SAVE_TYPES[item.ext];
+    const raw = isRaw(item);
+    const keep = raw ? "image/jpeg" : SAVE_TYPES[item.ext];
     const mime = keep ?? "image/png";
     const dot = item.path.lastIndexOf(".");
     const stem = dot > item.path.lastIndexOf("\\") ? item.path.slice(0, dot) : item.path;
-    const target = overwrite ? item.path : `${stem}_edited.${keep ? item.ext : "png"}`;
+    const target = overwrite && !raw ? item.path : `${stem}_edited.${raw ? "jpg" : keep ? item.ext : "png"}`;
     try {
       setMsg("Saving…");
       const bytes = await encode(mime);
@@ -1051,22 +1371,27 @@ export default function Editor({ item, onClose, onSaved }: Props) {
       else if (tool === "adjust") commitAdjust();
       else if (tool === "filter") applyFilter();
     } else if (k === "escape") {
-      if (ctxMenu || selFly) {
+      if (ctxMenu || fly || picking) {
         setCtxMenu(null);
-        setSelFly(false);
-      } else if (confirm) setConfirm(null);
+        setFly(null);
+        setPicking(false);
+      } else if (panel) setPanel(null);
+      else if (confirm) setConfirm(null);
       else if (tool === "filter" && filterId) setFilterId(null);
       else if (draft.current) draft.current = null;
       else if (crop) setCrop(null);
       else if (sel) setSel(null);
       else tryClose();
     } else if (k === "delete" && sel) fillSelection();
-    else if (k === "[") (tool === "mosaic" ? setMbrush : setBrush)((v: number) => Math.max(2, Math.round(v / 1.2)));
-    else if (k === "]") (tool === "mosaic" ? setMbrush : setBrush)((v: number) => Math.min(1000, Math.round(v * 1.2)));
+    else if (k === "[") (tool === "mosaic" ? setMbrush : tool === "clone" ? setCbrush : setBrush)((v: number) => Math.max(2, Math.round(v / 1.2)));
+    else if (k === "]") (tool === "mosaic" ? setMbrush : tool === "clone" ? setCbrush : setBrush)((v: number) => Math.min(1000, Math.round(v * 1.2)));
     else if (!ctrl && !e.altKey) {
-      const hit = [...SEL_MODES, ...TOOLS].find((x) => x[3].toLowerCase() === k);
-      if (!hit) return;
-      setTool(hit[0]);
+      if (k === "u") setTool("shape");
+      else {
+        const hit = [...SEL_MODES, ...TOOLS].find((x) => x[3].toLowerCase() === k);
+        if (!hit) return;
+        setTool(hit[0]);
+      }
     } else return;
     e.preventDefault();
     redraw();
@@ -1094,8 +1419,16 @@ export default function Editor({ item, onClose, onSaved }: Props) {
   }, [textOpen]);
 
   // ---------- render ----------
+  const adjOn = adjActive(adj) || advActive(adv);
+  // hold to see the picture without the filter / adjustment
+  const compareBtn = (disabled: boolean) => (
+    <button disabled={disabled} title="Hold to see the picture without it"
+      onPointerDown={() => { comparing.current = true; redraw(); }}
+      onPointerUp={() => { comparing.current = false; redraw(); }}
+      onPointerLeave={() => { if (comparing.current) { comparing.current = false; redraw(); } }}>Compare (hold)</button>
+  );
   const textScreen = text ? { x: vt.current.ox + text.x * vt.current.scale, y: vt.current.oy + text.y * vt.current.scale } : null;
-  const canOverwrite = !!SAVE_TYPES[item.ext];
+  const canOverwrite = !!SAVE_TYPES[item.ext] && !isRaw(item);
 
   return (
     <div className="editor">
@@ -1134,7 +1467,20 @@ export default function Editor({ item, onClose, onSaved }: Props) {
         <button className="ed-close" onClick={tryClose} title="Close (Esc)"><IClose /></button>
       </div>
 
-      <div className="ed-opts">
+      <div className={"ed-opts" + (optsHidden ? " hidden" : "")}>
+        <button className="ed-hide" onClick={() => setOptsHidden(!optsHidden)}
+          title={optsHidden ? "Show the options" : "Hide the options to see more of the picture"}>{optsHidden ? "▾" : "▴"}</button>
+        {!optsHidden && <>
+        {tool === "clone" && (
+          <>
+            <label>Size <input type="range" min={2} max={600} value={cbrush} onChange={(e) => setCbrush(+e.target.value)} /> <b>{cbrush}px</b></label>
+            <label>Hardness <input type="range" min={0} max={100} value={chard} onChange={(e) => setChard(+e.target.value)} /> <b>{chard}%</b></label>
+            <label>Opacity <input type="range" min={5} max={100} value={opacity} onChange={(e) => setOpacity(+e.target.value)} /> <b>{opacity}%</b></label>
+            <label title="On: the copy-from point moves along with every stroke. Off: each stroke starts again from the same point.">
+              <input type="checkbox" checked={aligned} onChange={(e) => setAligned(e.target.checked)} /> Aligned</label>
+            <span className="ed-hint">{cloneSet ? "Paint to copy · Alt+click = new copy-from point · [ ] size" : "Alt+click where to copy from, then paint"}</span>
+          </>
+        )}
         {(tool === "brush" || tool === "text") && (
           <>
             <label>Color <input type="color" value={color} onChange={(e) => setColor(e.target.value)} /></label>
@@ -1196,12 +1542,15 @@ export default function Editor({ item, onClose, onSaved }: Props) {
           <div className="ed-filter-box">
             <div className="ed-filters">
               {FILTERS.map(([id, name]) => (
-                <button key={id} className={filterId === id ? "on" : ""} onClick={() => setFilterId(filterId === id ? null : id)}>{name}</button>
+                <button key={id} className={"ed-fbtn" + (filterId === id ? " on" : "")} title={name}
+                  style={samples[id] ? { backgroundImage: `url(${samples[id]})` } : undefined}
+                  onClick={() => setFilterId(filterId === id ? null : id)}><span>{name}</span></button>
               ))}
             </div>
             <div className="ed-filter-row">
               <label>Strength <input type="range" min={0} max={100} value={strength} onChange={(e) => setStrength(+e.target.value)} /> <b>{strength}%</b></label>
               <button className="primary" disabled={!filterId || !strength || !!busy} onClick={applyFilter}>Apply (Enter)</button>
+              {compareBtn(!filterId)}
               <button disabled={!filterId} onClick={() => setFilterId(null)}>Cancel</button>
               <span className="ed-hint">{busy || (sel ? "Only the selected area" : "Pick a filter to preview it")}</span>
             </div>
@@ -1217,8 +1566,15 @@ export default function Editor({ item, onClose, onSaved }: Props) {
               </label>
             ))}
             <div className="ed-adj-btns">
-              <button className="primary" disabled={!adjActive(adj)} onClick={commitAdjust}>Apply (Enter)</button>
-              <button disabled={!adjActive(adj)} onClick={() => setAdj(ADJ_ZERO)}>Reset</button>
+              <button className="primary" disabled={!adjOn} onClick={commitAdjust}>Apply (Enter)</button>
+              <button disabled={!adjOn} onClick={resetAdjust}>Reset</button>
+              {compareBtn(!adjOn)}
+              <button className={picking ? "on" : ""} onClick={() => setPicking(!picking)}
+                title="Click a spot in the picture that should be grey or white: Warmth and Tint are set from it">⌖ Grey spot</button>
+              <span className="ed-sep" />
+              {PANELS.map(([k, name]) => (
+                <button key={k} className={"ed-panel-btn" + (panel === k ? " on" : "")} onClick={() => setPanel(panel === k ? null : k)}>{name}</button>
+              ))}
               {sel && <span className="ed-hint">Only the selected area</span>}
             </div>
           </div>
@@ -1234,29 +1590,49 @@ export default function Editor({ item, onClose, onSaved }: Props) {
             <button onClick={() => setSel(null)} title="Ctrl+D">Deselect</button>
           </span>
         )}
+        </>}
       </div>
 
       <div className="ed-body">
         <div className="ed-tools">
-          <div className="ed-group" onMouseLeave={() => setSelFly(false)}>
+          <div className="ed-group" onMouseEnter={() => setFly("sel")} onMouseLeave={flyLater}>
             {(() => {
               const m = SEL_MODES.find((x) => x[0] === selMode)!;
               const on = tool === "rect" || tool === "lasso" || tool === "poly";
               return (
-                <button className={on ? "on" : ""} title={`${m[2]} (${m[3]}) · right-click or ▸ for other selection tools`}
-                  onClick={() => setTool(selMode)} onContextMenu={(e) => { e.preventDefault(); setSelFly(!selFly); }}>
+                <button className={on ? "on" : ""} onClick={() => setTool(selMode)}>
                   <span className="ed-ti">{m[1]()}</span>
-                  <span className="ed-more" onClick={(e) => { e.stopPropagation(); setSelFly(!selFly); }}>▸</span>
+                  <span className="ed-more">▸</span>
                 </button>
               );
             })()}
-            {selFly && (
-              <div className="ed-flyout">
-                {SEL_MODES.map(([m, Icon, title, key]) => (
-                  <button key={m} className={tool === m ? "on" : ""} onClick={() => setTool(m)}>
-                    <span className="ed-ti"><Icon /></span>{title.split(" — ")[0]}<kbd>{key}</kbd>
-                  </button>
-                ))}
+            {fly === "sel" && (
+              <div className="ed-flyout-wrap">
+                <div className="ed-flyout">
+                  {SEL_MODES.map(([m, Icon, title, key]) => (
+                    <button key={m} className={tool === m ? "on" : ""} onClick={() => setTool(m)}>
+                      <span className="ed-ti"><Icon /></span>{title.split(" — ")[0]}<kbd>{key}</kbd>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+          <div className="ed-group" onMouseEnter={() => setFly("shape")} onMouseLeave={flyLater}>
+            <button className={tool === "shape" ? "on" : ""} onClick={() => setTool("shape")}>
+              <span className="ed-ti ed-glyph">{SHAPES.find((x) => x[0] === shapeKind)![1]}</span>
+              <span className="ed-more">▸</span>
+            </button>
+            {fly === "shape" && (
+              <div className="ed-flyout-wrap">
+                <div className="ed-flyout">
+                  {SHAPES.map(([k, icon, title]) => (
+                    <button key={k} className={tool === "shape" && shapeKind === k ? "on" : ""}
+                      onClick={() => { setShapeKind(k); setTool("shape"); setFly(null); }}>
+                      <span className="ed-ti ed-glyph">{icon}</span>{title.split(" (")[0]}<kbd>U</kbd>
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
           </div>
@@ -1267,9 +1643,9 @@ export default function Editor({ item, onClose, onSaved }: Props) {
           ))}
         </div>
         <div className="ed-canvas" ref={wrapRef}>
-          <canvas ref={viewRef} className={"ed-view tool-" + tool}
+          <canvas ref={viewRef} className={"ed-view tool-" + tool + (picking ? " picking" : "")}
             onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
-            onPointerLeave={() => { mouse.current = null; redraw(); }}
+            onPointerLeave={() => { mouse.current = null; redrawOverlay(); }}
             onDoubleClick={onDoubleClick}
             onWheel={(e) => {
               const r = e.currentTarget.getBoundingClientRect();
@@ -1298,6 +1674,9 @@ export default function Editor({ item, onClose, onSaved }: Props) {
           )}
           {err && <div className="stage-empty">{err}</div>}
         </div>
+        {tool === "adjust" && panel && (
+          <AdjustPanel kind={panel} adv={adv} setAdv={setAdv} hist={hist} onClose={() => setPanel(null)} />
+        )}
         {ctxMenu && (
           <div className="menu-veil ed-menu" onMouseDown={() => setCtxMenu(null)} onContextMenu={(e) => { e.preventDefault(); setCtxMenu(null); }}>
             <div className="menu" style={{ left: Math.min(ctxMenu.x, window.innerWidth - 230), top: Math.min(ctxMenu.y, window.innerHeight - 170) }}

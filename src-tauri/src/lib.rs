@@ -1,5 +1,6 @@
 mod files;
 mod native;
+mod raw;
 mod thumbs;
 
 use serde::Serialize;
@@ -177,7 +178,7 @@ fn jpeg_orientation(path: &str) -> Option<u16> {
     None
 }
 
-fn tiff_orientation(t: &[u8]) -> Option<u16> {
+pub(crate) fn tiff_orientation(t: &[u8]) -> Option<u16> {
     let le = match t.get(0..2)? {
         b"II" => true,
         b"MM" => false,
@@ -204,6 +205,9 @@ fn tiff_orientation(t: &[u8]) -> Option<u16> {
 }
 
 fn dims_of(path: &str) -> Option<(usize, usize)> {
+    if raw::is_raw(path) {
+        return None; // known once the picture is shown
+    }
     let s = imagesize::size(path).ok()?;
     let lower = path.to_lowercase();
     let jpeg = [".jpg", ".jpeg", ".jpe", ".jfif", ".pjpeg", ".pjp"].iter().any(|e| lower.ends_with(e));
@@ -276,7 +280,12 @@ pub fn run() {
             files::reveal,
             files::recycle,
             native::start_drag,
-            native::ctrl_down
+            native::ctrl_down,
+            raw::develop_open,
+            raw::develop_preview,
+            raw::develop_full,
+            raw::develop_save,
+            raw::develop_close
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

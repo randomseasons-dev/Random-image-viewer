@@ -3,13 +3,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { Entry, Item, Meta, Place, SortKey, View, bucket, fmtDur, fmtSize, infoShort, load, normPath, parentOf, save, shuffleRank, toItem } from "./lib";
+import { Entry, Item, Meta, Place, SortKey, View, bucket, fmtDur, fmtSize, infoShort, isRaw, load, normPath, parentOf, save, shuffleRank, toItem } from "./lib";
 import { clearVideoQueue } from "./videoThumbs";
 import Tree from "./Tree";
 import FileView from "./FileView";
 import Stage, { FitMode } from "./Stage";
-import { THEMES, applyTheme } from "./themes";
+import { THEMES, applyTheme, themeId } from "./themes";
 import Editor from "./Editor";
+import RawDevelop from "./RawDevelop";
 import { IBack, IEdit, IFull, IFwd, IInfo, IRefresh, ISettings, IShuffle, ISortAsc, ISortDesc, IUp } from "./icons";
 import "./App.css";
 
@@ -141,11 +142,13 @@ export default function App() {
   const [cutSet, setCutSet] = useState<Set<string>>(new Set());
   const [seed, setSeed] = useState(() => (Math.random() * 2 ** 32) >>> 0);
   const [editItem, setEditItem] = useState<Item | null>(null);
+  const [devItem, setDevItem] = useState<Item | null>(null);
+  const editStart = useRef<HTMLCanvasElement | null>(null);
   const [menu, setMenu] = useState<Menu | null>(null);
   const [notice, setNotice] = useState("");
   const [props, setProps] = useState<Item | null>(null);
   const [fsFit, setFsFit] = useState<FitMode>(() => load("fsFit", "fit"));
-  const [theme, setTheme] = useState<string>(() => load("theme", "graphite"));
+  const [theme, setTheme] = useState<string>(() => themeId(load("theme", "graphite")));
   const [settings, setSettings] = useState(false);
   const anchor = useRef<string | null>(null);
   const stageKeys = useRef<((e: KeyboardEvent) => boolean) | null>(null);
@@ -248,6 +251,27 @@ export default function App() {
     loadDir(p);
   };
   const up = () => cwd && go(parentOf(cwd), cwd);
+  // mouse side buttons in the browser: back / forward only through the folders opened in the folder tree
+  const treeH = useRef<{ list: string[]; i: number }>({ list: [], i: -1 });
+  const goTree = (path: string) => {
+    const h = treeH.current;
+    if (h.i < 0 && cwdRef.current !== null && cwdRef.current !== path) {
+      h.list = [cwdRef.current];
+      h.i = 0;
+    }
+    if (h.list[h.i] !== path) {
+      h.list = [...h.list.slice(0, h.i + 1), path];
+      h.i = h.list.length - 1;
+    }
+    go(path);
+  };
+  const treeStep = (d: number) => {
+    const h = treeH.current;
+    const j = h.i + d;
+    if (j < 0 || j >= h.list.length) return;
+    h.i = j;
+    go(h.list[j]);
+  };
   const refresh = () => cwd !== null && loadDir(cwd, [...sels]);
 
   // startup: command-line file/folder, else last folder, else Pictures
@@ -547,7 +571,12 @@ export default function App() {
     setSeed((Math.random() * 2 ** 32) >>> 0);
     setSortKey("shuffle");
   };
-  const edit = (it: Item | null) => it?.kind === "image" && setEditItem(it);
+  const edit = (it: Item | null) => {
+    if (it?.kind !== "image") return;
+    editStart.current = null;
+    if (isRaw(it)) setDevItem(it);
+    else setEditItem(it);
+  };
 
   const openMenu = useCallback(async (path: string | null, e: React.MouseEvent) => {
     const it = path ? sortedRef.current.find((i) => i.path === path) ?? null : null;
@@ -598,7 +627,7 @@ export default function App() {
   // ---------- keyboard ----------
   const keyRef = useRef<(e: KeyboardEvent) => void>(() => {});
   keyRef.current = (e: KeyboardEvent) => {
-    if (e.defaultPrevented || editItem) return;
+    if (e.defaultPrevented || editItem || devItem) return;
     if (settings) {
       if (e.key === "Escape") setSettings(false);
       return;
@@ -672,10 +701,9 @@ export default function App() {
     const now = performance.now();
     if (now - sideAt.current < 250) return; // the same click can arrive twice (Windows + page)
     sideAt.current = now;
-    if (editItem || menu || props || settings) return;
+    if (editItem || devItem || menu || props || settings) return;
     if (fs) step(b === 3 ? -1 : 1);
-    else if (b === 3) back();
-    else fwd();
+    else treeStep(b === 3 ? -1 : 1);
   };
 
   useEffect(() => {
@@ -843,7 +871,7 @@ export default function App() {
 
       <div className="main">
         <div className="pane-tree" style={{ width: treeW }}>
-          <Tree places={places} cwd={cwd ?? ""} onOpen={go} />
+          <Tree places={places} cwd={cwd ?? ""} onOpen={goTree} />
         </div>
         <Splitter onDrag={(dx, done) => {
           const w = Math.max(140, Math.min(600, load<number>("treeW", 230) + dx));
@@ -927,10 +955,8 @@ export default function App() {
             <div className="themes">
               {THEMES.map((t) => (
                 <button key={t.id} className={"theme-card" + (theme === t.id ? " on" : "")} onClick={() => setTheme(t.id)}>
-                  <span className="theme-prev">
-                    {t.swatch.map((c, i) => <i key={i} style={{ background: c }} />)}
-                  </span>
-                  <span>{t.name}</span>
+                  <span className="theme-name">{t.name}</span>
+                  <span className="theme-note">{t.note}</span>
                 </button>
               ))}
             </div>
@@ -943,8 +969,18 @@ export default function App() {
 
       {props && <PropsDialog item={props} meta={meta[props.path]} onClose={() => setProps(null)} />}
 
+      {devItem && (
+        <RawDevelop key={devItem.path} item={devItem} onClose={() => setDevItem(null)}
+          onSaved={(p) => cwdRef.current !== null && loadDir(cwdRef.current, [p])}
+          onEdit={(c) => {
+            editStart.current = c;
+            setEditItem(devItem);
+            setDevItem(null);
+          }} />
+      )}
+
       {editItem && (
-        <Editor key={editItem.path} item={editItem} onClose={() => setEditItem(null)}
+        <Editor key={editItem.path} item={editItem} initial={editStart.current} onClose={() => setEditItem(null)}
           onSaved={(p) => cwdRef.current !== null && loadDir(cwdRef.current, p)} />
       )}
     </div>

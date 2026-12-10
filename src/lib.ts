@@ -14,7 +14,10 @@ const NATIVE = "jpg jpeg jpe jfif pjpeg pjp png apng gif webp bmp dib ico svg av
 const CONVERT = new Set("tif tiff tga dds hdr exr qoi pnm pbm pgm ppm pam ff".split(" "));
 // no Rust decoder: thumbnail = the file itself
 const DIRECT = new Set(["svg", "avif"]);
-const IMAGE = new Set([...NATIVE, ...CONVERT]);
+// camera RAW: shown via the picture stored inside the file, edited through "Develop"
+const RAW = new Set("cr2 cr3 crw nef nrw arw srf sr2 raf orf rw2 dng pef srw 3fr iiq mos mef erf kdc dcr mrw".split(" "));
+const IMAGE = new Set([...NATIVE, ...CONVERT, ...RAW]);
+export const isRaw = (it: { ext: string }) => RAW.has(it.ext);
 const VIDEO = new Set("mp4 m4v webm mov mkv ogv 3gp".split(" "));
 
 export const extOf = (name: string) => {
@@ -39,7 +42,7 @@ export const thumbSrc = (it: Item, w: number, g: number) =>
 
 // v= changes when the file is saved over, so the webview does not show a cached old version
 export const fullSrc = (it: Item) =>
-  CONVERT.has(it.ext) ? `${thumbUrl(it.path, 0, 0)}&v=${it.modified}` : `${convertFileSrc(it.path)}?v=${it.modified}`;
+  CONVERT.has(it.ext) || RAW.has(it.ext) ? `${thumbUrl(it.path, 0, 0)}&v=${it.modified}` : `${convertFileSrc(it.path)}?v=${it.modified}`;
 
 /** Stable pseudo-random rank of a path for a shuffle seed */
 export function shuffleRank(path: string, seed: number) {
