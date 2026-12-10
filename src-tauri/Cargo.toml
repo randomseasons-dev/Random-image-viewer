@@ -1,6 +1,6 @@
 [package]
 name = "picture-viewer"
-version = "1.6.0"
+version = "1.7.0"
 description = "Random Image Viewer"
 authors = ["Dong Nguyen"]
 edition = "2021"

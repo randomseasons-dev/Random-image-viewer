@@ -545,6 +545,12 @@ export default function App() {
   const same = (a: string, b: string) => normPath(a).toLowerCase() === normPath(b).toLowerCase();
   dropRef.current = async (paths, pos) => {
     const dpr = window.devicePixelRatio || 1;
+    // the editor is open: it asks whether to add the picture as a layer
+    if (editItem) {
+      window.dispatchEvent(new CustomEvent("pv-editor-drop", { detail: { paths, x: pos.x / dpr, y: pos.y / dpr } }));
+      return;
+    }
+    if (devItem) return;
     const internal = dragOut.current !== null;
     const dest = folderAt(pos.x / dpr, pos.y / dpr);
     if (!dest) {
@@ -981,6 +987,13 @@ export default function App() {
 
       {editItem && (
         <Editor key={editItem.path} item={editItem} initial={editStart.current} onClose={() => setEditItem(null)}
+          places={places} gen={gen}
+          onOpenOther={(it) => {
+            editStart.current = null;
+            setEditItem(null);
+            if (isRaw(it)) setDevItem(it);
+            else setTimeout(() => setEditItem(it), 0);
+          }}
           onSaved={(p) => cwdRef.current !== null && loadDir(cwdRef.current, p)} />
       )}
     </div>
